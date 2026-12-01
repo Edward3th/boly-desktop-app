@@ -2,6 +2,10 @@ import { WindowManager } from './WindowManager'
 import axios from 'axios'
 import { EventEmitter } from 'events'
 
+// A session check that takes longer than this counts as a network failure,
+// which never signs anyone out (only a 401 does).
+const SESSION_CHECK_TIMEOUT_MS = 15 * 1000
+
 export class AuthService extends EventEmitter {
   private static instance: AuthService
   private sessionMonitoringInterval: NodeJS.Timeout | null = null
@@ -38,7 +42,8 @@ export class AuthService extends EventEmitter {
           `${apiBaseUrl}/v1/auth/validate-session`,
           {},
           {
-            headers: { Authorization: `Bearer ${currentToken}` }
+            headers: { Authorization: `Bearer ${currentToken}` },
+            timeout: SESSION_CHECK_TIMEOUT_MS
           }
         )
 
@@ -47,8 +52,20 @@ export class AuthService extends EventEmitter {
           return false
         }
       } catch (sessionError) {
-        console.error('Backend session validation failed:', sessionError)
-        return false
+        // Only a 401 means the server rejected the session. A timeout, a lost
+        // connection, a 5xx or a 429 says nothing about it, and on a busy
+        // school network they are common: treating them as a rejection closed
+        // games mid-play at the first failure. The game's own heartbeat still
+        // ends a session the server refuses, after tolerating a few failures.
+        const status = axios.isAxiosError(sessionError) ? sessionError.response?.status : undefined
+        if (status === 401) {
+          console.log('Session rejected by the server (401)')
+          return false
+        }
+        console.warn(
+          'Session check failed (network or server problem, keeping the game open):',
+          status ?? (sessionError as Error)?.message
+        )
       }
 
       const base64Url = currentToken.split('.')[1]
@@ -103,7 +120,8 @@ export class AuthService extends EventEmitter {
             `${apiBaseUrl}/v1/auth/validate-session`,
             {},
             {
-              headers: { Authorization: `Bearer ${currentToken}` }
+              headers: { Authorization: `Bearer ${currentToken}` },
+              timeout: SESSION_CHECK_TIMEOUT_MS
             }
           )
 

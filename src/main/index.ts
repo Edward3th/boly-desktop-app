@@ -106,7 +106,11 @@ function registerIpcHandlers() {
       // @ts-ignore
       const apiBaseUrl = import.meta.env.VITE_APP_API_URL
       const url = `${apiBaseUrl}${path}`
-      const response = await axios({ url, method, data, headers })
+      // The API answers within 30 s (its function limit), so a request still
+      // open after 45 s is stuck on the network: fail it instead of leaving
+      // the window waiting. It comes back as an error with no status, which
+      // the window treats as a network problem, not a rejected session.
+      const response = await axios({ url, method, data, headers, timeout: 45 * 1000 })
       return response.data
     } catch (error: any) {
       console.error('API request error:', error)

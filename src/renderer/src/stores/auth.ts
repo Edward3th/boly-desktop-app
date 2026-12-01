@@ -6,6 +6,9 @@ import type { Router } from 'vue-router'
 import type { User } from '@/types'
 import useSharedDevice from '@/desktop-stores/sharedDevice'
 
+// How often the window asks the server whether the session is still valid.
+const SESSION_VALIDATION_INTERVAL_MS = 30 * 1000
+
 // Why a profile sign-in failed, for the profiles screen.
 export type ProfileLoginResult =
   | { ok: true }
@@ -18,7 +21,9 @@ const useAuth = defineStore('auth', {
     isLoggedIn: false,
     error: undefined,
     verifying: false,
-    lastTokenCheck: 0
+    lastTokenCheck: 0,
+    // Last time the server confirmed the session (see checkToken).
+    lastSessionValidation: 0
   }),
   actions: {
     // Stores a fresh sign-in. On a shared computer it also saves (or moves to
@@ -159,24 +164,36 @@ const useAuth = defineStore('auth', {
           return
         }
 
-        // After grace period, validate session with backend
-        try {
-          const sessionResponse = await axios.post(
-            '/v1/auth/validate-session',
-            {},
-            {
-              headers: { Authorization: `Bearer ${this.token}` }
+        // After the grace period, ask the server at most every 30 seconds.
+        // checkToken runs before every API request; the main process also
+        // validates every 30 seconds (AuthService.startSessionMonitoring).
+        if (forceLoad || Date.now() - this.lastSessionValidation >= SESSION_VALIDATION_INTERVAL_MS) {
+          try {
+            await axios.post(
+              '/v1/auth/validate-session',
+              {},
+              {
+                headers: { Authorization: `Bearer ${this.token}` }
+              }
+            )
+            this.lastSessionValidation = Date.now()
+          } catch (sessionError: any) {
+            // Only a 401 means the server rejected this session (expired, or
+            // signed in on another computer). A timeout, a lost connection, a
+            // 5xx or a 429 says nothing about the session; on a busy school
+            // network they are common, and signing out on them kicked students
+            // out of the app. Keep the session and try again later.
+            const status = sessionError?.response?.status
+            if (status === 401) {
+              console.warn('Session rejected by the server (401) - signing out')
+              await this.logout()
+              return
             }
-          )
-
-          if (sessionResponse.status !== 200) {
-            throw new Error('Session validation failed')
+            console.warn(
+              'Session check failed (network or server problem, staying signed in):',
+              status ?? sessionError?.message
+            )
           }
-        } catch (sessionError) {
-          console.error('Session validation failed:', sessionError)
-          this.logout()
-          this.verifying = false
-          return
         }
 
         const tokenData = jwtDecode(localStorage.getItem('token')!)
