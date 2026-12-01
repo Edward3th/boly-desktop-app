@@ -1,7 +1,6 @@
 import { spawn, execFile } from 'child_process'
 import fs from 'fs'
 import { BrowserWindow } from 'electron'
-import { is } from '@electron-toolkit/utils'
 import axios from 'axios'
 import { WindowManager } from './WindowManager'
 import { AchievementNotifier } from './AchievementNotifier'
@@ -93,7 +92,11 @@ export default class GameService {
           play_time: Math.round(totalPlayTimeMinutes)
         },
         {
-          headers: { Authorization: `Bearer ${token}` }
+          headers: { Authorization: `Bearer ${token}` },
+          // Without a limit, a request stuck on a bad network piles up with
+          // the next minute's. A timeout counts as a network failure: the game
+          // stays open (only a 403 closes it).
+          timeout: 15 * 1000
         }
       )
       console.log(`Playtime updated for game ${game_id}: ${totalPlayTimeMinutes} minutes`)
@@ -288,9 +291,11 @@ export default class GameService {
           '-token', token,
           '-boly_events_dir', `"${eventsDir}"`
         ]
-        // A dev build of the app talks to a local API: point the game at it
-        // too. The SDK accepts -api_base; the released app never sends it.
-        if (is.dev) args.push('-api_base', apiBaseUrl)
+        // Point the game at the same API as the app, so its heartbeats follow
+        // the app when the API moves (api.boly.cl since phase 5 of the AWS
+        // migration). The SDK and the ParamsCatcher scripts accept -api_base;
+        // without it they use the address built into the game.
+        args.push('-api_base', apiBaseUrl)
 
         if (!appPath || !fs.existsSync(appPath)) {
           this.gameSessionLaunching = false
