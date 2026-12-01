@@ -150,7 +150,7 @@ const useAuth = defineStore('auth', {
 
           // Token is valid locally, set user as logged in
           const user = useUser()
-          user.setUser(tokenData as User)
+          user.applyToken(tokenData)
           this.isLoggedIn = true
           this.token = localStorage.getItem('token')!
           this.sessionId = localStorage.getItem('sessionId') || ''
@@ -184,7 +184,7 @@ const useAuth = defineStore('auth', {
           await this.refreshToken()
         } else {
           const user = useUser()
-          user.setUser(tokenData as User)
+          user.applyToken(tokenData)
           this.isLoggedIn = true
           this.token = localStorage.getItem('token')!
           this.sessionId = localStorage.getItem('sessionId') || ''

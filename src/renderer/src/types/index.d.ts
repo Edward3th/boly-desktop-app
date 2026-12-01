@@ -282,8 +282,8 @@ export interface UserUpdateRequest {
 }
 
 export interface PasswordUpdateRequest {
-  oldpass: string
-  pass: string
+  currentPassword: string
+  newPassword: string
 }
 
 export interface SubscriptionState {

@@ -39,14 +39,36 @@ const handleResize = () => {
   isMobile.value = window.innerWidth < 768
 }
 
-onMounted(() => {
+// <input type="date"> only shows "YYYY-MM-DD"; a full timestamp leaves it blank.
+function toDateInput(value: unknown): string {
+  const text = value ? String(value) : ''
+  return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : ''
+}
+
+function fillForm(): void {
   username.value = user.username
   email.value = user.email
-  birthday.value = user.birthday?.toString() || ''
+  birthday.value = toDateInput(user.birthday)
   bio.value = user.bio || ''
+}
 
-  // Add resize event listener
+onMounted(async () => {
   window.addEventListener('resize', handleResize)
+
+  fillForm()
+  // The store may still hold the copy from the sign-in token (no bio or
+  // birthday, and the old name), so start from what the server has saved.
+  if (user.userId) {
+    try {
+      const response = await axios.get(`/v1/users/${user.userId}`)
+      if (response.status === 200) {
+        user.setUser(response.data)
+        fillForm()
+      }
+    } catch (error) {
+      console.error('Error fetching user data:', error)
+    }
+  }
 })
 
 onBeforeUnmount(() => {
@@ -97,8 +119,8 @@ async function UpdateUser(patch: UserUpdateRequest): Promise<void> {
 function ChangePassword(): void {
   if (repassword.value === password.value) {
     const request: PasswordUpdateRequest = {
-      oldpass: oldpassword.value,
-      pass: password.value
+      currentPassword: oldpassword.value,
+      newPassword: password.value
     }
 
     UpdatePassword(request)
@@ -305,9 +327,9 @@ async function UpdatePassword(request: PasswordUpdateRequest): Promise<void> {
             />
           </template>
         </TagAbove>
-        <button class="apply-button btn-purple mobile-button" @click="ChangeUserInfo()">
-          <SimpleLoadingIcon v-if="dataLoading" />
-          <span v-if="!dataLoading">{{ $t('apply') }}</span>
+        <button class="apply-button btn-purple mobile-button" @click="ChangePassword()">
+          <SimpleLoadingIcon v-if="passwordLoading" />
+          <span v-if="!passwordLoading">{{ $t('apply') }}</span>
         </button>
       </div>
 

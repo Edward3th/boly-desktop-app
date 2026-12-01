@@ -33,6 +33,15 @@ const useUser = defineStore('user', {
       this.developerId = userData.developer_id || userData.developerId
       this.email_verified = userData.email_verified || userData.emailVerified || false
     },
+    // The token's username, email and picture are a copy taken at sign-in, and
+    // it carries no bio or birthday. Only use it to fill an empty store (app
+    // start or another account's token); once this account is loaded from
+    // /v1/users/:id, putting the token back would undo any profile edit.
+    applyToken(tokenData: any) {
+      const tokenUserId = tokenData?.id ?? tokenData?.user_id
+      if (this.userId && tokenUserId && String(this.userId) === String(tokenUserId)) return
+      this.setUser(tokenData)
+    },
     clearUser() {
       this.$state = {
         userId: 0,
@@ -80,7 +89,7 @@ const useUser = defineStore('user', {
     },
     async updatePassword(data: PasswordUpdateRequest) {
       try {
-        const response = await axios.patch('/v1/users/pass', data)
+        const response = await axios.patch(`/v1/users/${this.userId}/password`, data)
         if (response.status === 200) {
           return { success: true, message: response.data.message }
         }
