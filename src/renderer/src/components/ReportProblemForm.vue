@@ -37,13 +37,22 @@ async function SendReport() {
 
   try {
     // Send report through your backend API
+    // The end of the app's log file goes with the report (tokens and keys
+    // already blanked out by the main process), so the problem can be traced.
+    let appLog = null
+    try {
+      appLog = (await window.electronAPI?.getLogTail()) || null
+    } catch {
+      appLog = null
+    }
     const reportData = {
       title: title.value,
       email: email.value || null,
       category: category.value,
       details: details.value,
       user_agent: navigator.userAgent,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
+      app_log: appLog
     }
 
     const response = await axios.post('/v1/support/report', reportData)

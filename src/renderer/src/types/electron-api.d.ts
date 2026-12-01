@@ -35,7 +35,20 @@ interface ElectronAPIExtended {
     gameName?: string
   }) => Promise<{ success?: boolean; error?: string; reported?: boolean }>
   /** Closes the open game (native or browser-style) and records its final playtime. */
-  endGameSession: () => Promise<void>
+  endGameSession: (reason?: string) => Promise<void>
+  // Sends an event to the API's event_log (see EventReporter in the main process).
+  reportEvent: (event: {
+    category: string
+    code: string
+    severity?: 'info' | 'warning' | 'error'
+    message?: string | null
+    details?: Record<string, unknown> | null
+    gameId?: number | null
+    httpStatus?: number | null
+    requestId?: string | null
+    token?: string | null
+  }) => Promise<void>
+  getLogTail: () => Promise<string>
   isGameRunning: (gameId: number) => Promise<boolean>
   /**
    * buildKey is recorded in the install folder; previousRoot is the folder of

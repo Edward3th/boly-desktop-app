@@ -5,6 +5,20 @@ import axios from 'axios'
 import { exec } from 'child_process'
 import extract from 'extract-zip'
 import { WindowManager } from './WindowManager'
+import { EventReporter } from './EventReporter'
+
+// Tells the window, and sends failures to event_log: today a failed download
+// or install is only shown to the student.
+function notifyWindow(channel: string, payload: { gameId?: unknown; error?: unknown; [key: string]: unknown }): void {
+  WindowManager.getInstance().send(channel, payload)
+  if (channel !== 'download-error' && channel !== 'install-error') return
+  void EventReporter.getInstance().report({
+    category: 'install',
+    code: channel === 'download-error' ? 'download_failed' : 'install_failed',
+    gameId: Number(payload.gameId) || null,
+    message: String(payload.error ?? 'unknown error').slice(0, 500)
+  })
+}
 import { removeAchievementManifest } from './buildManifest'
 
 // Written into every install's root: which build is on disk. The renderer's
@@ -138,7 +152,7 @@ export class InstallerService {
     const req = { token, game_id, is_web: false, ...(build_id != null ? { build_id } : {}) }
     const file_game_id = game_id
     try {
-      WindowManager.getInstance().send('download-started', {
+      notifyWindow('download-started', {
         gameId: file_game_id,
         gameName: gameName
       })
@@ -150,7 +164,7 @@ export class InstallerService {
       })
 
       if (!responseUrl.data) {
-        WindowManager.getInstance().send('download-error', {
+        notifyWindow('download-error', {
           gameId: file_game_id,
           error: 'Failed to get download URL'
         })
@@ -194,7 +208,7 @@ export class InstallerService {
         const now = Date.now()
         if (now - lastProgressUpdate > UPDATE_INTERVAL) {
           lastProgressUpdate = now
-          WindowManager.getInstance().send('download-progress', {
+          notifyWindow('download-progress', {
             gameId: file_game_id,
             progress: percent,
             downloaded: downloaded,
@@ -210,7 +224,7 @@ export class InstallerService {
         response.data.pipe(writer)
         writer.on('finish', () => {
           const gamePath = path.join(this.getLibraryPath(), `${gameNameNoSymbols}`)
-          WindowManager.getInstance().send('download-complete', {
+          notifyWindow('download-complete', {
             gameId: file_game_id,
             installPath: gamePath
           })
@@ -223,7 +237,7 @@ export class InstallerService {
           resolve(tempPath)
         })
         writer.on('error', (err) => {
-          WindowManager.getInstance().send('download-error', {
+          notifyWindow('download-error', {
             gameId: file_game_id,
             error: err.message
           })
@@ -232,7 +246,7 @@ export class InstallerService {
       })
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error'
-      WindowManager.getInstance().send('download-error', {
+      notifyWindow('download-error', {
         gameId: file_game_id,
         error: errorMessage
       })
@@ -258,7 +272,7 @@ export class InstallerService {
     options: InstallOptions = {}
   ): Promise<any> {
     try {
-      WindowManager.getInstance().send('install-started', {
+      notifyWindow('install-started', {
         gameId: game_id,
         installPath: destinationRoute
       })
@@ -267,7 +281,7 @@ export class InstallerService {
       exec(command, (err, stdout) => {
         if (err) {
           console.error('Error:', err.message)
-          WindowManager.getInstance().send('install-error', {
+          notifyWindow('install-error', {
             gameId: game_id,
             error: err.message,
             installPath: destinationRoute
@@ -289,7 +303,7 @@ export class InstallerService {
               fs.copyFileSync(installerRoute, destExePath)
               this.deleteFile(installerRoute)
               this.finishInstall(destinationRoute, options)
-              WindowManager.getInstance().send('install-complete', {
+              notifyWindow('install-complete', {
                 gameId: game_id,
                 installPath: destExePath,
                 installRoot: destinationRoute,
@@ -297,7 +311,7 @@ export class InstallerService {
               })
             } catch (copyErr) {
               console.error('Failed to copy standalone exe:', copyErr)
-              WindowManager.getInstance().send('install-error', {
+              notifyWindow('install-error', {
                 gameId: game_id,
                 error: String(copyErr),
                 installPath: destinationRoute
@@ -326,7 +340,7 @@ export class InstallerService {
               : exeFiles[0]
 
           this.finishInstall(destinationRoute, options)
-          WindowManager.getInstance().send('install-complete', {
+          notifyWindow('install-complete', {
             gameId: game_id,
             installPath: exePath,
             installRoot: destinationRoute,
@@ -360,7 +374,7 @@ export class InstallerService {
     options: InstallOptions = {}
   ): Promise<any> {
     try {
-      WindowManager.getInstance().send('install-started', {
+      notifyWindow('install-started', {
         gameId: game_id,
         installPath: destinationRoute
       })
@@ -395,7 +409,7 @@ export class InstallerService {
       if (entry) {
         console.log(`Installed ${entry.kind} build, entry point:`, entry.path)
         this.finishInstall(destinationRoute, options)
-        WindowManager.getInstance().send('install-complete', {
+        notifyWindow('install-complete', {
           gameId: game_id,
           installPath: entry.path,
           installRoot: destinationRoute,
@@ -404,7 +418,7 @@ export class InstallerService {
         return true
       }
 
-      WindowManager.getInstance().send('install-error', {
+      notifyWindow('install-error', {
         gameId: game_id,
         error: 'No executable or index.html found in the extracted build',
         installPath: destinationRoute
@@ -422,7 +436,7 @@ export class InstallerService {
       } catch (cleanupErr) {
         console.error('Failed to clean up staging folder:', cleanupErr)
       }
-      WindowManager.getInstance().send('install-error', {
+      notifyWindow('install-error', {
         gameId: game_id,
         error: err.message,
         installPath: destinationRoute

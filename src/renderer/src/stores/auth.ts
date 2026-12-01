@@ -9,6 +9,14 @@ import useSharedDevice from '@/desktop-stores/sharedDevice'
 // How often the window asks the server whether the session is still valid.
 const SESSION_VALIDATION_INTERVAL_MS = 30 * 1000
 
+// Sign-outs the student chose are routine; the rest are worth a look.
+const SIGN_OUT_SEVERITY: Record<string, 'info' | 'warning'> = {
+  manual: 'info',
+  switch_profile: 'info',
+  idle: 'info',
+  screen_locked: 'info'
+}
+
 // Why a profile sign-in failed, for the profiles screen.
 export type ProfileLoginResult =
   | { ok: true }
@@ -148,7 +156,7 @@ const useAuth = defineStore('auth', {
           const tokenData = jwtDecode(localStorage.getItem('token')!)
           if (tokenData.exp! < Date.now() / 1000) {
             console.log('Token expired locally during grace period')
-            this.logout()
+            this.logout('token_expired')
             this.verifying = false
             return
           }
@@ -186,7 +194,7 @@ const useAuth = defineStore('auth', {
             const status = sessionError?.response?.status
             if (status === 401) {
               console.warn('Session rejected by the server (401) - signing out')
-              await this.logout()
+              await this.logout('session_rejected')
               return
             }
             console.warn(
@@ -304,11 +312,27 @@ const useAuth = defineStore('auth', {
         throw error.response?.data || new Error('Failed to verify email')
       }
     },
-    async logout() {
+    // reason says why, for the API's event_log: 'manual' (the student chose
+    // to), 'session_rejected' (the server answered 401), 'session_invalidated'
+    // (the main process got a 401), 'token_expired', 'idle', 'screen_locked',
+    // 'switch_profile', 'leftover_session'.
+    async logout(reason: string = 'manual') {
+      // Sent with the token it happened under: it's about to be cleared.
+      try {
+        await window.electronAPI?.reportEvent({
+          category: 'session',
+          code: `signed_out_${reason}`,
+          severity: SIGN_OUT_SEVERITY[reason] ?? 'warning',
+          message: `Signed out (${reason})`,
+          token: this.token || localStorage.getItem('token')
+        })
+      } catch {
+        // Reporting must never block a sign-out.
+      }
       // Close the open game first, while the token can still record its final
       // playtime — otherwise it keeps running on this account after sign-out.
       try {
-        await window.electronAPI?.endGameSession()
+        await window.electronAPI?.endGameSession(reason === 'manual' ? 'signed_out' : `signed_out_${reason}`)
       } catch (error) {
         console.error('Error closing the active game on logout:', error)
       }

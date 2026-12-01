@@ -316,7 +316,7 @@ router.beforeEach(async (to, from, next) => {
   const signInPath = () => (shared.hasProfiles ? '/profiles' : '/login')
 
   try {
-    await shared.init(() => auth.logout())
+    await shared.init(() => auth.logout('leftover_session'))
     await auth.checkToken()
 
     if (auth.isLoggedIn && STORE_ONLY_PATHS.has(to.path)) {

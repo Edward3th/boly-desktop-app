@@ -24,7 +24,20 @@ interface ElectronAPIExtended {
     uninstallerPath: string
   }) => Promise<{ success: boolean; message?: string; error?: string }>
   isGameRunning: (gameId: number) => Promise<boolean>
-  endGameSession: () => Promise<void>
+  endGameSession: (reason?: string) => Promise<void>
+  // Sends an event to the API's event_log (see EventReporter in the main process).
+  reportEvent: (event: {
+    category: string
+    code: string
+    severity?: 'info' | 'warning' | 'error'
+    message?: string | null
+    details?: Record<string, unknown> | null
+    gameId?: number | null
+    httpStatus?: number | null
+    requestId?: string | null
+    token?: string | null
+  }) => Promise<void>
+  getLogTail: () => Promise<string>
   searchExeFiles: (baseDir?: string) => Promise<{ files?: string[]; error?: string }>
   listLibraryFolders: () => Promise<{
     folders?: { name: string; root: string; entry: string; kind: 'exe' | 'html'; buildKey?: string }[]

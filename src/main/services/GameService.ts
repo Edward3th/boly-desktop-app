@@ -3,6 +3,7 @@ import fs from 'fs'
 import { BrowserWindow } from 'electron'
 import axios from 'axios'
 import { WindowManager } from './WindowManager'
+import { EventReporter } from './EventReporter'
 import { AchievementNotifier } from './AchievementNotifier'
 import { AuthService } from './AuthService'
 import { LocalGameServer } from './LocalGameServer'
@@ -162,10 +163,14 @@ export default class GameService {
     })
   }
 
-  public cleanupActiveGameSession(): Promise<void> {
+  // Why the app closed a game, by process id, for the event its exit sends.
+  private closeReasons = new Map<number, string>()
+
+  public cleanupActiveGameSession(reason?: string): Promise<void> {
     if (this.endingGameSession) return this.endingGameSession
     const session = this.activeGameSession
     if (!session) return Promise.resolve()
+    if (reason) this.closeReasons.set(session.pid, reason)
 
     this.endingGameSession = (async () => {
       console.log(`Terminating active game session with PID: ${session.pid}`)
@@ -368,7 +373,7 @@ export default class GameService {
               const isAuthenticated = await AuthService.getInstance().checkUserAuthentication()
               if (!isAuthenticated) {
                 console.warn(`[GameService] ✗ User is no longer authenticated — terminating game (PID: ${this.activeGameSession.pid})`)
-                await this.cleanupActiveGameSession()
+                await this.cleanupActiveGameSession('session_rejected')
                 return
               }
 
@@ -386,7 +391,7 @@ export default class GameService {
 
               if (!updateSuccess) {
                 console.warn(`[GameService] ✗ Playtime update failed (auth rejected) — terminating game (PID: ${this.activeGameSession.pid})`)
-                await this.cleanupActiveGameSession()
+                await this.cleanupActiveGameSession('playtime_rejected')
                 return
               }
             } catch {
@@ -400,6 +405,24 @@ export default class GameService {
         appProcess.on('exit', async (code) => {
           const sessionSecs = (Date.now() - (this.activeGameSession?.sessionStartTime ?? Date.now())) / 1000
           console.log(`[GameService] Game process exited (PID: ${appProcess.pid}, exit code: ${code}, ran for ~${sessionSecs.toFixed(1)}s)`)
+          // Every game exit goes to event_log: on its own (with its exit
+          // code) or closed by the app (with why).
+          const closedBy = appProcess.pid ? this.closeReasons.get(appProcess.pid) : undefined
+          if (appProcess.pid) this.closeReasons.delete(appProcess.pid)
+          const quiet = closedBy === 'ended_from_app' || closedBy === 'signed_out'
+          void EventReporter.getInstance().report(
+            {
+              category: 'game',
+              code: closedBy ? 'closed_by_app' : code === 0 ? 'exit_normal' : 'exit_error',
+              severity: closedBy ? (quiet ? 'info' : 'warning') : code === 0 ? 'info' : 'error',
+              gameId: game_id,
+              message: closedBy
+                ? `Closed by the app (${closedBy}) after ${Math.round(sessionSecs)} s`
+                : `Exited with code ${code} after ${Math.round(sessionSecs)} s`,
+              details: { exit_code: code, run_seconds: Math.round(sessionSecs), reason: closedBy ?? null }
+            },
+            token
+          )
           if (sessionSecs < 15) {
             console.warn(`[GameService] ⚠ Game exited within 15 seconds — this usually means the game rejected its license key.`)
             console.warn(`[GameService]   Check the backend logs for validateToken errors for game_id=${game_id}`)

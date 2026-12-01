@@ -35,7 +35,7 @@ watch(
 
 // Hand the computer to the next student right away.
 const switchProfile = async () => {
-  await auth.logout()
+  await auth.logout('switch_profile')
   router.push(shared.hasProfiles ? '/profiles' : '/login')
 }
 

@@ -29,7 +29,7 @@ function hide(): void {
 
 async function signOut(reason: string): Promise<void> {
   hide()
-  await auth.logout()
+  await auth.logout(reason === 'lock' ? 'screen_locked' : 'idle')
   router.push({ path: '/profiles', query: { reason } })
 }
 

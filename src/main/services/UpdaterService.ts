@@ -1,5 +1,6 @@
 import { autoUpdater } from 'electron-updater'
 import { WindowManager } from './WindowManager'
+import { EventReporter } from './EventReporter'
 
 // Where installed apps look for new versions: the release workflow uploads
 // latest.yml, the installer and its blockmap to this public S3 folder. Not
@@ -69,6 +70,14 @@ export class UpdaterService {
 
     autoUpdater.on('error', (error) => {
       console.error('Update error:', error)
+      // A school stuck on an old version is hard to notice otherwise.
+      void EventReporter.getInstance().report({
+        category: 'update',
+        code: 'update_failed',
+        severity: 'warning',
+        message: `${error?.name ?? 'Error'}: ${error?.message ?? String(error)}`.slice(0, 500),
+        details: { status: this.state.status, version: this.state.version ?? null }
+      })
       this.setState({ status: 'error', version: this.state.version })
     })
 

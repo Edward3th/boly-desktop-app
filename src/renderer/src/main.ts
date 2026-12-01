@@ -13,13 +13,29 @@ import axios from 'axios'
 // Set app start time for grace period calculations
 ;(window as any).appStartTime = Date.now()
 
+// The window's own errors reach the log file (through the console) and the
+// API's event_log. The main process sends the same error once a minute at most.
+const reportWindowError = (code: string, error: unknown, where?: string): void => {
+  const e = error instanceof Error ? error : null
+  void window.electronAPI
+    ?.reportEvent({
+      category: 'crash',
+      code,
+      message: e ? `${e.name}: ${e.message}` : String(error).slice(0, 500),
+      details: { where: where ?? null, stack: e?.stack?.slice(0, 2000) ?? null, route: location.hash || location.pathname }
+    })
+    .catch(() => {})
+}
+
 if (process.env.NODE_ENV === 'production') {
   window.addEventListener('error', (event) => {
     console.error('Global error caught:', event.error)
+    reportWindowError('window_error', event.error ?? event.message, `${event.filename}:${event.lineno}`)
   })
 
   window.addEventListener('unhandledrejection', (event) => {
     console.error('Unhandled promise rejection:', event.reason)
+    reportWindowError('window_unhandled_rejection', event.reason)
   })
 }
 
@@ -63,7 +79,7 @@ if (window.electron && window.electron.ipcRenderer) {
     console.log('Session invalidated by another desktop login')
 
     // Force logout in the auth store
-    await auth.logout()
+    await auth.logout('session_invalidated')
 
     // On a shared computer the API ends a session left idle; the next
     // student just picks a profile. Elsewhere, explain what happened.

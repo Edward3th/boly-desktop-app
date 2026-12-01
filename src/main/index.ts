@@ -8,10 +8,38 @@ import GameService from './services/GameService'
 import { UpdaterService } from './services/UpdaterService'
 import { LocalGameServer } from './services/LocalGameServer'
 import { SharedDeviceService } from './services/SharedDeviceService'
+import { LogFile } from './services/LogFile'
+import { EventReporter, AppEvent } from './services/EventReporter'
 import axios from 'axios'
 import fs from 'fs'
 import path from 'path'
 require('dotenv').config()
+
+// First, so even a failed start leaves a trace in the log file.
+LogFile.getInstance().init()
+const eventReporter = EventReporter.getInstance()
+
+// Crashes reach the log file and the API's event_log. Listening to
+// uncaughtException also replaces Electron's error dialog, which a student
+// can't do anything with.
+process.on('uncaughtException', (error) => {
+  console.error('Uncaught exception in the main process:', error)
+  void eventReporter.report({
+    category: 'crash',
+    code: 'main_uncaught_exception',
+    message: `${error.name}: ${error.message}`,
+    details: { stack: error.stack?.slice(0, 2000) ?? null }
+  })
+})
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection in the main process:', reason)
+  void eventReporter.report({
+    category: 'crash',
+    code: 'main_unhandled_rejection',
+    message: reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason),
+    details: reason instanceof Error ? { stack: reason.stack?.slice(0, 2000) ?? null } : null
+  })
+})
 
 // Privileges have to be declared before the protocol layer starts, which
 // happens on app ready — this cannot move into whenReady().
@@ -206,10 +234,21 @@ function registerIpcHandlers() {
   // PC can't keep playing (and earning achievements) on the previous account.
   // The renderer calls it before the logout request, while the token can
   // still record the final playtime.
-  ipcMain.handle('end-game-session', async () => {
-    await gameService.cleanupActiveGameSession()
+  ipcMain.handle('end-game-session', async (_event, reason?: string) => {
+    await gameService.cleanupActiveGameSession(typeof reason === 'string' ? reason : 'ended_from_app')
     await gameService.cleanupActiveLocalGameSession()
   })
+
+  // The window reports its own events (sign-outs, its errors). It sends the
+  // token it had, because a sign-out event is sent after the token is gone.
+  ipcMain.handle('report-event', (_event, payload: AppEvent & { token?: string | null }) => {
+    if (!payload || typeof payload !== 'object') return
+    const { token, ...event } = payload
+    return eventReporter.report(event, typeof token === 'string' ? token : null)
+  })
+
+  // The end of the log file, for "Reportar un problema".
+  ipcMain.handle('get-log-tail', () => LogFile.getInstance().tail(200))
 
   // Test IPC
   ipcMain.on('ping', () => console.log('pong'))
@@ -225,6 +264,35 @@ app.whenReady().then(() => {
 
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
+    LogFile.getInstance().attach(window.webContents)
+  })
+
+  // @ts-ignore
+  eventReporter.init(import.meta.env.VITE_APP_API_URL || '')
+
+  // The window or a helper process (GPU, network) dying: the student sees a
+  // blank window or a frozen app.
+  app.on('render-process-gone', (_event, _contents, details) => {
+    console.error('Window process gone:', details)
+    void eventReporter.report(
+      {
+        category: 'crash',
+        code: 'window_process_gone',
+        message: `${details.reason} (exit code ${details.exitCode})`,
+        details: { reason: details.reason, exit_code: details.exitCode }
+      },
+      null
+    )
+  })
+  app.on('child-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit') return
+    console.error('Helper process gone:', details)
+    void eventReporter.report({
+      category: 'crash',
+      code: 'helper_process_gone',
+      message: `${details.type} ${details.reason} (exit code ${details.exitCode})`,
+      details: { type: details.type, reason: details.reason, exit_code: details.exitCode, name: details.name ?? null }
+    })
   })
 
   // Register Handlers
@@ -283,7 +351,7 @@ app.whenReady().then(() => {
   // Listen for session invalidation to cleanup games
   authService.on('session-invalidated', async () => {
     console.log('Session invalidated event received. Cleaning up games.')
-    await gameService.cleanupActiveGameSession()
+    await gameService.cleanupActiveGameSession('session_invalidated')
     await gameService.cleanupActiveLocalGameSession()
   })
 
