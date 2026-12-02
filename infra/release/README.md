@@ -24,8 +24,17 @@ Solo `s3:PutObject` (y las partes de subidas grandes) en:
 No puede leer ni borrar, ni tocar `builds/` o `images/`.
 
 Solo lo puede asumir un workflow que corre en la rama `main` de
-`Edward3th/boly-desktop-app`. Si el repo cambia de dueño o de nombre, hay que
-desplegar el stack con el `GithubRepo` nuevo.
+`Edward3th/boly-desktop-app`. El repo usa el sujeto OIDC inmutable de GitHub:
+el token no dice `repo:Edward3th/boly-desktop-app`, sino
+`repo:Edward3th@33163802/boly-desktop-app@947410945`, con los ID numéricos del
+dueño y del repo. Así, un repo nuevo con el mismo nombre no puede asumir el rol.
+
+Si el repo cambia de dueño o de nombre, ver el prefijo nuevo y desplegar el
+stack con ese `GithubRepo`:
+
+```bash
+gh api repos/Edward3th/boly-desktop-app/actions/oidc/customization/sub
+```
 
 ## Crear o actualizar
 
@@ -35,6 +44,13 @@ aws cloudformation deploy --region us-east-2 --stack-name boly-desktop-release -
 
 El proveedor OIDC de GitHub ya existe en la cuenta (lo crea el stack de la web,
 en `ffstudios-shop/infra/web`).
+
+Al actualizar, `deploy` conserva los parámetros que ya tenía el stack aunque
+cambie su valor por defecto en `stack.json`. Para cambiar uno, pasarlo con
+`--parameter-overrides`.
+
+El usuario de IAM `boly-releases` quedó sin llaves y ya no se usa. Se puede
+borrar junto con su política `boly-s3-release-upload`.
 
 ## Secretos que siguen en el repo
 

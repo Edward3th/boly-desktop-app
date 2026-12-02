@@ -4,7 +4,8 @@
   "Parameters": {
     "GithubRepo": {
       "Type": "String",
-      "Default": "Edward3th/boly-desktop-app"
+      "Default": "Edward3th@33163802/boly-desktop-app@947410945",
+      "Description": "The repo as its OIDC subject names it: owner@id/name@id, because the repo uses GitHub's immutable subject"
     },
     "GithubBranch": {
       "Type": "String",
