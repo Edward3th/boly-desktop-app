@@ -340,8 +340,8 @@ changes.
 Commit the rebuilt zip to `main` to start the `Publish developer kit` GitHub
 Actions workflow. It uploads the zip to the stable S3 URL and checks its SHA-256
 metadata and public URL. It can also be run manually from GitHub Actions.
-The workflow publishes as the `boly-releases` IAM user, whose
-`boly-s3-release-upload` policy allows `s3:PutObject` on
-`arn:aws:s3:::mem-testbuk-24092024/devkit/boly-dev-kit-es.zip` since
-2026-12-02 (before that, every run failed with `AccessDenied` and the kit in
-S3 stayed at the 2026-10-18 version).
+The workflow publishes through the `boly-desktop-release` role, which GitHub
+assumes with OIDC (no stored AWS keys); see `infra/release/README.md`. The role
+may write `devkit/boly-dev-kit-es.zip`. Before 2026-12-02 the workflow used the
+`boly-releases` IAM user, which could not write there, so every run failed with
+`AccessDenied` and the kit in S3 stayed at the 2026-10-18 version.

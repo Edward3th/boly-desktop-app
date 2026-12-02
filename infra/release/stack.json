@@ -1,0 +1,71 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Role that GitHub Actions assumes, without stored keys, to publish the desktop installer, its update feed and the developer kit. See README.md here.",
+  "Parameters": {
+    "GithubRepo": {
+      "Type": "String",
+      "Default": "Edward3th/boly-desktop-app"
+    },
+    "GithubBranch": {
+      "Type": "String",
+      "Default": "main"
+    },
+    "Bucket": {
+      "Type": "String",
+      "Default": "mem-testbuk-24092024"
+    }
+  },
+  "Resources": {
+    "ReleaseRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "boly-desktop-release",
+        "Description": "GitHub Actions publishes the desktop app and the developer kit from the main branch",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Federated": { "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com" }
+              },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+                  "token.actions.githubusercontent.com:sub": { "Fn::Sub": "repo:${GithubRepo}:ref:refs/heads/${GithubBranch}" }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "publish-release",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "InstallerUpdateFeedAndKit",
+                  "Effect": "Allow",
+                  "Action": ["s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+                  "Resource": [
+                    { "Fn::Sub": "arn:aws:s3:::${Bucket}/boly-Setup.exe" },
+                    { "Fn::Sub": "arn:aws:s3:::${Bucket}/updates/*" },
+                    { "Fn::Sub": "arn:aws:s3:::${Bucket}/devkit/boly-dev-kit-es.zip" }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "RoleArn": {
+      "Value": { "Fn::GetAtt": ["ReleaseRole", "Arn"] }
+    }
+  }
+}

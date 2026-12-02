@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write # to assume boly-desktop-release (infra/release), without stored keys
 
 jobs:
   publish:
@@ -18,10 +19,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::442426865433:role/boly-desktop-release
+          aws-region: ${{ secrets.AWS_REGION }}
+
       - name: Upload and verify the developer kit
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
           BUCKET: ${{ secrets.AWS_S3_BUCKET }}
         run: |

@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write # to assume boly-desktop-release (infra/release), without stored keys
 
 jobs:
   check-version:
@@ -63,11 +64,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx electron-builder --win --publish always
 
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::442426865433:role/boly-desktop-release
+          aws-region: ${{ secrets.AWS_REGION }}
+
       - name: Upload to S3
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
         run: |
           aws s3 cp "dist_new\boly-${{ needs.check-version.outputs.version }}-setup.exe" "s3://${{ secrets.AWS_S3_BUCKET }}/boly-Setup.exe" --cache-control no-cache
           # Update feed for installed apps (UPDATE_FEED_URL in UpdaterService.ts).
