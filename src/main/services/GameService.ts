@@ -3,7 +3,7 @@ import fs from 'fs'
 import { BrowserWindow } from 'electron'
 import axios from 'axios'
 import { WindowManager } from './WindowManager'
-import { EventReporter } from './EventReporter'
+import { EventReporter, type AppEvent } from './EventReporter'
 import { AchievementNotifier } from './AchievementNotifier'
 import { AuthService } from './AuthService'
 import { LocalGameServer } from './LocalGameServer'
@@ -357,7 +357,7 @@ export default class GameService {
         }
 
         this.gameSessionLaunching = false
-        notifier.start(game_id, validationResponse.data.tempKey, eventsDir)
+        notifier.start(game_id, validationResponse.data.tempKey, eventsDir, token)
 
         WindowManager.getInstance().send('game-started', {
           gameId: game_id,
@@ -405,24 +405,40 @@ export default class GameService {
         appProcess.on('exit', async (code) => {
           const sessionSecs = (Date.now() - (this.activeGameSession?.sessionStartTime ?? Date.now())) / 1000
           console.log(`[GameService] Game process exited (PID: ${appProcess.pid}, exit code: ${code}, ran for ~${sessionSecs.toFixed(1)}s)`)
-          // Every game exit goes to event_log: on its own (with its exit
-          // code) or closed by the app (with why).
           const closedBy = appProcess.pid ? this.closeReasons.get(appProcess.pid) : undefined
           if (appProcess.pid) this.closeReasons.delete(appProcess.pid)
           const quiet = closedBy === 'ended_from_app' || closedBy === 'signed_out'
-          void EventReporter.getInstance().report(
-            {
-              category: 'game',
-              code: closedBy ? 'closed_by_app' : code === 0 ? 'exit_normal' : 'exit_error',
-              severity: closedBy ? (quiet ? 'info' : 'warning') : code === 0 ? 'info' : 'error',
-              gameId: game_id,
-              message: closedBy
-                ? `Closed by the app (${closedBy}) after ${Math.round(sessionSecs)} s`
-                : `Exited with code ${code} after ${Math.round(sessionSecs)} s`,
-              details: { exit_code: code, run_seconds: Math.round(sessionSecs), reason: closedBy ?? null }
-            },
-            token
-          )
+          const runSeconds = Math.round(sessionSecs)
+          // A game on Boly SDK 0.4.1+ says why it closed itself: the server
+          // rejected its session (403), or the API was out of reach.
+          const sdkEnd = closedBy ? null : AchievementNotifier.getInstance().takeSessionEnd()
+          const exitEvent: AppEvent = sdkEnd
+            ? {
+                source: 'game',
+                category: 'game',
+                code: `sdk_${sdkEnd.reason}`,
+                severity: sdkEnd.reason === 'rejected' ? 'warning' : 'error',
+                gameId: game_id,
+                httpStatus: sdkEnd.httpStatus,
+                message:
+                  `The game ended its session (${sdkEnd.reason}) after ${runSeconds} s` +
+                  (sdkEnd.httpStatus ? `: HTTP ${sdkEnd.httpStatus}` : '') +
+                  (sdkEnd.error ? ` — ${sdkEnd.error}` : ''),
+                details: { exit_code: code, run_seconds: runSeconds, reason: sdkEnd.reason, sdk: sdkEnd.details }
+              }
+            : {
+                category: 'game',
+                code: closedBy ? 'closed_by_app' : code === 0 ? 'exit_normal' : 'exit_error',
+                severity: closedBy ? (quiet ? 'info' : 'warning') : code === 0 ? 'info' : 'error',
+                gameId: game_id,
+                message: closedBy
+                  ? `Closed by the app (${closedBy}) after ${runSeconds} s`
+                  : `Exited with code ${code} after ${runSeconds} s`,
+                details: { exit_code: code, run_seconds: runSeconds, reason: closedBy ?? null }
+              }
+          // Every game exit goes to event_log: on its own (with its exit
+          // code, or the SDK's reason) or closed by the app (with why).
+          void EventReporter.getInstance().report(exitEvent, token)
           if (sessionSecs < 15) {
             console.warn(`[GameService] ⚠ Game exited within 15 seconds — this usually means the game rejected its license key.`)
             console.warn(`[GameService]   Check the backend logs for validateToken errors for game_id=${game_id}`)
@@ -431,10 +447,12 @@ export default class GameService {
                 gameId: game_id,
                 stage: 'early_exit',
                 code: 'quit_on_start',
-                message: `Game exited after ${sessionSecs.toFixed(1)}s with exit code ${code}`,
+                message:
+                  `Game exited after ${sessionSecs.toFixed(1)}s with exit code ${code}` +
+                  (sdkEnd ? ` (SDK: ${sdkEnd.reason}${sdkEnd.httpStatus ? `, HTTP ${sdkEnd.httpStatus}` : ''})` : ''),
                 exitCode: code,
-                runSeconds: Math.round(sessionSecs),
-                details: { output: output.text(), app_path: appPath }
+                runSeconds,
+                details: { output: output.text(), app_path: appPath, sdk_end: sdkEnd }
               },
               token
             )

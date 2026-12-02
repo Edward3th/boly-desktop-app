@@ -17,6 +17,9 @@ import { WindowManager } from './WindowManager'
 export type Severity = 'info' | 'warning' | 'error'
 
 export interface AppEvent {
+  // 'game' for what the game's SDK told the app (its heartbeat failures and
+  // why it closed)
+  source?: 'app' | 'game'
   category: string
   code: string
   severity?: Severity
@@ -28,7 +31,7 @@ export interface AppEvent {
 }
 
 interface QueuedEvent {
-  source: 'app'
+  source: 'app' | 'game'
   category: string
   code: string
   severity: Severity
@@ -158,7 +161,7 @@ export class EventReporter {
     if (this.recent.size > 1000) this.recent.clear()
 
     this.queue.push({
-      source: 'app',
+      source: event.source ?? 'app',
       category: event.category,
       code: event.code,
       severity: event.severity ?? 'error',
