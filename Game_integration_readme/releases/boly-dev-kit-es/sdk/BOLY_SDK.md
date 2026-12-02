@@ -1,6 +1,6 @@
 # Boly SDK — referencia para integrar con IA
 
-Los cuatro motores están en 0.4.0.
+Los cuatro motores están en 0.4.1.
 
 Referencia completa del SDK de Boly para un asistente de IA (Claude Code,
 Cursor, Copilot, etc.) que trabaja **dentro del proyecto de un juego** en
@@ -45,14 +45,17 @@ El SDK:
 6. Reporta **logros** (desde 0.2.0) con una cola en disco que reintenta sola.
 7. Le avisa a la **app de Boly** de cada logro desbloqueado, para que muestre
    su aviso tipo Steam encima del juego (desde 0.3.0, §4).
+8. Le avisa a la app de cada heartbeat fallido y del motivo de cada cierre,
+   para el registro de errores de Boly (desde 0.4.1). No hay nada que
+   programar.
 
 Razones de cierre (`EndReason`):
 
 | Razón | Cuándo |
 |---|---|
 | `MissingKey` | El `.exe` se abrió sin `-key` (no vino desde la app de Boly). |
-| `Rejected` | El servidor respondió 403: otro equipo abrió la misma cuenta, la sesión expiró, se perdió el acceso, o falló la validación inicial. |
-| `Unreachable` | 4 heartbeats seguidos sin respuesta válida (sin red, 5xx, 429). Un fallo aislado se tolera. |
+| `Rejected` | El servidor respondió 403: otro equipo abrió la misma cuenta, la sesión expiró o se perdió el acceso. |
+| `Unreachable` | 4 heartbeats seguidos sin respuesta válida (sin red, 5xx, 429). Un fallo aislado se tolera. Al abrir el juego, el primer heartbeat se reintenta a los 2, 4 y 8 s (desde 0.4.1). |
 
 **Modo editor:** dentro del editor (Play de Unity, F5 de Godot, PIE de Unreal,
 Run de GameMaker) y sin `-key`, el SDK no hace peticiones, no cierra el juego,
@@ -103,8 +106,8 @@ integración antigua (`ParamsCatcher`) y no está claro el flujo de escenas.
 
 | Motor | Versión mínima | Formato | Carpeta en el kit | Estado |
 |---|---|---|---|---|
-| Unity | 2021.3 LTS | Paquete UPM `cl.boly.sdk` | `sdk/unity/cl.boly.sdk/` | 0.4.0 probado en Unity 2021.3.40f1 y 6000 |
-| Godot | 4.0 (GDScript) | Addon + autoload `Boly` | `sdk/godot/addons/boly_sdk/` | Sin probar en el motor |
+| Unity | 2021.3 LTS | Paquete UPM `cl.boly.sdk` | `sdk/unity/cl.boly.sdk/` | 0.4.1 probado en Unity 2021.3.40f1; 0.4.0 también en 6000 |
+| Godot | 4.0 (GDScript) | Addon + autoload `Boly` | `sdk/godot/addons/boly_sdk/` | 0.4.1 probado en Godot 4.7.2 (exportación Windows) |
 | Unreal | 5.0 | Plugin C++/Blueprint `BolySDK` | `sdk/unreal/BolySDK/` | Sin compilar |
 | GameMaker | runtime 2024 | Script `boly_sdk` + objeto `obj_boly` | `sdk/gamemaker/` | Sin probar en el motor |
 
@@ -294,7 +297,7 @@ desbloqueado!", nombre y un sonido corto. El juego no tiene que dibujar nada.
 
 | Miembro | Tipo | Descripción |
 |---|---|---|
-| `BolySDK.Version` | `const string` | `"0.4.0"` |
+| `BolySDK.Version` | `const string` | `"0.4.1"` |
 | `BolySDK.IsReady` | `bool` | Sesión validada (en el editor, de inmediato). |
 | `BolySDK.OnReady` | `event Action` | Una vez, con el primer heartbeat válido. Si te suscribes tarde no se dispara: revisa `IsReady` antes. |
 | `BolySDK.OnSessionEnded` | `event Action<BolyEndReason>` | Justo antes de cerrar el juego. |
@@ -394,7 +397,7 @@ pausa) y sobrevive a `change_scene_to_file()`.
 
 | Miembro | Tipo | Descripción |
 |---|---|---|
-| `Boly.VERSION` | `const String` | `"0.4.0"` |
+| `Boly.VERSION` | `const String` | `"0.4.1"` |
 | `Boly.is_ready` | `bool` | Sesión validada (en el editor, en el frame siguiente al arranque). |
 | `Boly.session_ready` | `signal` | Una vez. Si conectas tarde, revisa `is_ready` antes. |
 | `Boly.session_ended(reason: EndReason)` | `signal` | Justo antes de cerrar. |
@@ -582,7 +585,7 @@ listo y pide a la persona que haga estos pasos en el IDE.
 
 | Función | Retorna | Descripción |
 |---|---|---|
-| `BOLY_VERSION` | macro | `"0.4.0"` |
+| `BOLY_VERSION` | macro | `"0.4.1"` |
 | `boly_is_ready()` | `bool` | Sesión validada (desde el IDE, de inmediato). |
 | `boly_on_ready(cb)` | — | `cb()` cuando quede lista; si ya lo está, la llama al tiro. |
 | `boly_on_session_ended(cb)` | — | `cb(reason)` justo antes de cerrar. |

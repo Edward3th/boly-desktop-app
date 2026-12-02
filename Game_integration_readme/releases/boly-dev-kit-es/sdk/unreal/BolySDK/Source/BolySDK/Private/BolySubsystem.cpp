@@ -32,6 +32,18 @@ namespace
 	constexpr int32 MaxConsecutiveFailures = 4;
 	// Una peticion colgada cuenta como fallo en vez de detener el heartbeat.
 	constexpr float RequestTimeoutSeconds = 15.0f;
+	// El texto de error de un aviso a la app se corta a este largo.
+	constexpr int32 MaxNoticeError = 200;
+
+	const TCHAR* ReasonCode(EBolyEndReason Reason)
+	{
+		switch (Reason)
+		{
+		case EBolyEndReason::MissingKey: return TEXT("missing_key");
+		case EBolyEndReason::Rejected: return TEXT("rejected");
+		default: return TEXT("unreachable");
+		}
+	}
 }
 
 void UBolySubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -44,6 +56,8 @@ void UBolySubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	}
 
 	ParseCommandLine();
+	StartSeconds = FPlatformTime::Seconds();
+	NextBeatSeconds = HeartbeatSeconds;
 
 	if (Key.IsEmpty() || GameId < 0)
 	{
@@ -166,7 +180,7 @@ bool UBolySubsystem::Tick(float DeltaTime)
 	}
 
 	TimeSinceLastBeat += DeltaTime;
-	if (TimeSinceLastBeat >= HeartbeatSeconds && !bRequestInFlight)
+	if (TimeSinceLastBeat >= NextBeatSeconds && !bRequestInFlight)
 	{
 		TimeSinceLastBeat = 0.0f;
 		SendHeartbeat();
@@ -203,10 +217,13 @@ void UBolySubsystem::OnHeartbeatResponse(FHttpRequestPtr Request, FHttpResponseP
 	if (Code == 200)
 	{
 		ConsecutiveFailures = 0;
+		NextBeatSeconds = HeartbeatSeconds;
 		ApplyResponse(Response->GetContentAsString());
 		if (bFirstValidation)
 		{
 			bFirstValidation = false;
+			// El heartbeat periodico cuenta desde la validacion inicial.
+			TimeSinceLastBeat = 0.0f;
 			BecomeReady();
 		}
 		else if (PendingOps.Num() > 0)
@@ -217,21 +234,40 @@ void UBolySubsystem::OnHeartbeatResponse(FHttpRequestPtr Request, FHttpResponseP
 		return;
 	}
 
-	// 403 = sesion invalida / reemplazada / expirada / sin acceso. Si falla la
-	// validacion inicial tampoco hay sesion que iniciar.
-	if (Code == 403 || bFirstValidation)
+	// El cuerpo de la respuesta (el API explica ahi un 403), o el error de red
+	// si no hubo respuesta.
+	LastStatus = Code;
+	LastError = (Code > 0 && Response.IsValid()) ? Response->GetContentAsString() : FString();
+	if (LastError.IsEmpty())
 	{
-		UE_LOG(LogBoly, Error, TEXT("Sesion rechazada (%d)."), Code);
+		LastError = Request.IsValid() ? EHttpRequestStatus::ToString(Request->GetStatus()) : TEXT("no_response");
+	}
+	LastError = LastError.Left(MaxNoticeError);
+
+	// 403 = sesion invalida / reemplazada / expirada / sin acceso.
+	if (Code == 403)
+	{
+		UE_LOG(LogBoly, Error, TEXT("Sesion rechazada (403): %s"), *LastError);
 		EndSession(EBolyEndReason::Rejected);
 		return;
 	}
 
-	// Fallo transitorio (429, 5xx, red): se toleran varios seguidos.
+	// Fallo transitorio (400, 429, 5xx, red): se toleran varios seguidos,
+	// tambien en la validacion inicial.
 	++ConsecutiveFailures;
-	UE_LOG(LogBoly, Warning, TEXT("Heartbeat fallido %d/%d (%d)."), ConsecutiveFailures, MaxConsecutiveFailures, Code);
+	UE_LOG(LogBoly, Warning, TEXT("Heartbeat fallido %d/%d (%d): %s"), ConsecutiveFailures, MaxConsecutiveFailures, Code, *LastError);
+	WriteSessionNotice(TEXT("heartbeat_failed"), TEXT(""));
 	if (ConsecutiveFailures >= MaxConsecutiveFailures)
 	{
 		EndSession(EBolyEndReason::Unreachable);
+	}
+	else if (bFirstValidation)
+	{
+		// En una sala con muchos alumnos la red puede fallar justo al abrir: se
+		// reintenta a los 2, 4 y 8 s, mas un azar de hasta 1 s para que un
+		// curso entero no reintente a la vez (spec §3, regla 1).
+		NextBeatSeconds = static_cast<float>(1 << FMath::Clamp(ConsecutiveFailures, 1, 3)) + FMath::FRand();
+		TimeSinceLastBeat = 0.0f;
 	}
 }
 
@@ -375,6 +411,7 @@ void UBolySubsystem::EndSession(EBolyEndReason Reason)
 		return;
 	}
 	bEnding = true;
+	WriteSessionNotice(TEXT("session_ended"), ReasonCode(Reason));
 	OnSessionEnded.Broadcast(Reason);
 
 	UWorld* World = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr;
@@ -764,16 +801,9 @@ bool UBolySubsystem::IsTestAchievementAllowed() const
 	return Host == TEXT("localhost") || Host == TEXT("::1") || Host.StartsWith(TEXT("127."));
 }
 
-// Un archivo JSON por desbloqueo en la carpeta de -boly_events_dir: primero
-// .tmp y despues renombrado, asi la app nunca lee uno a medias. Sin carpeta no
-// se escribe nada, y un error de disco nunca afecta al juego.
+// Logro recien desbloqueado, para el aviso tipo Steam de la app.
 void UBolySubsystem::WriteAppNotice(const FString& ApiName, int32 Current, int32 Target) const
 {
-	if (EventsDir.IsEmpty() || !IFileManager::Get().DirectoryExists(*EventsDir))
-	{
-		return;
-	}
-
 	FString Json;
 	const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
 		TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json);
@@ -785,6 +815,41 @@ void UBolySubsystem::WriteAppNotice(const FString& ApiName, int32 Current, int32
 	Writer->WriteValue(TEXT("ts"), FDateTime::UtcNow().ToIso8601());
 	Writer->WriteObjectEnd();
 	Writer->Close();
+	WriteNoticeFile(Json, FString::Printf(TEXT("del logro %s"), *ApiName));
+}
+
+// Heartbeat fallido o motivo del cierre, para el registro de errores de la app.
+void UBolySubsystem::WriteSessionNotice(const TCHAR* Type, const TCHAR* Reason) const
+{
+	FString Json;
+	const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
+		TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json);
+	Writer->WriteObjectStart();
+	Writer->WriteValue(TEXT("type"), Type);
+	Writer->WriteValue(TEXT("reason"), Reason);
+	Writer->WriteValue(TEXT("http_status"), LastStatus);
+	Writer->WriteValue(TEXT("error"), LastError);
+	Writer->WriteValue(TEXT("failures"), ConsecutiveFailures);
+	Writer->WriteValue(TEXT("ready"), bReady);
+	Writer->WriteValue(TEXT("seconds"), static_cast<int32>(FPlatformTime::Seconds() - StartSeconds));
+	Writer->WriteValue(TEXT("session_id"), SessionId);
+	Writer->WriteValue(TEXT("sdk"), FString::Printf(TEXT("unreal/%s"), SdkVersion));
+	Writer->WriteValue(TEXT("ts"), FDateTime::UtcNow().ToIso8601());
+	Writer->WriteObjectEnd();
+	Writer->Close();
+	WriteNoticeFile(Json, FString::Printf(TEXT("(%s)"), Type));
+}
+
+// Avisos para la app de Boly en la carpeta de -boly_events_dir (spec §5.1 y
+// §5.2): un archivo JSON por aviso, primero .tmp y despues renombrado, asi la
+// app nunca lee uno a medias. Sin carpeta no se escribe nada, y un error de
+// disco nunca afecta al juego.
+void UBolySubsystem::WriteNoticeFile(const FString& Json, const FString& What) const
+{
+	if (EventsDir.IsEmpty() || !IFileManager::Get().DirectoryExists(*EventsDir))
+	{
+		return;
+	}
 
 	const FString FileName = FGuid::NewGuid().ToString(EGuidFormats::Digits).ToLower();
 	const FString TmpPath = FPaths::Combine(EventsDir, FileName + TEXT(".json.tmp"));
@@ -793,6 +858,6 @@ void UBolySubsystem::WriteAppNotice(const FString& ApiName, int32 Current, int32
 		!IFileManager::Get().Move(*FinalPath, *TmpPath))
 	{
 		IFileManager::Get().Delete(*TmpPath);
-		UE_LOG(LogBoly, Warning, TEXT("No se pudo avisar a la app del logro %s."), *ApiName);
+		UE_LOG(LogBoly, Warning, TEXT("No se pudo avisar a la app %s."), *What);
 	}
 }

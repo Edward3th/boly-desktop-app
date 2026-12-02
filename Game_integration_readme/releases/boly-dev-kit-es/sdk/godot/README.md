@@ -1,9 +1,10 @@
 # Boly SDK — Godot 4
 
-Addon `addons/boly_sdk`. Godot 4.x (GDScript). Versión 0.4.0; historial de 0.3.1 en [`CAMBIOS_0.3.1.md`](CAMBIOS_0.3.1.md).
+Addon `addons/boly_sdk`. Godot 4.x (GDScript). Versión 0.4.1; historial de 0.3.1 en [`CAMBIOS_0.3.1.md`](CAMBIOS_0.3.1.md).
 
-> **Estado:** escrito siguiendo el ParamsCatcher de Godot, pero aún no
-> probado en el motor. Pruébalo con el verifier antes de usarlo en un juego.
+> **Estado:** 0.4.1 probado en Godot 4.7.2 con una exportación Windows: el
+> verifier pasa sus 9 escenarios. Pruébalo igual con el verifier antes de
+> publicar un juego.
 
 ## Instalar
 

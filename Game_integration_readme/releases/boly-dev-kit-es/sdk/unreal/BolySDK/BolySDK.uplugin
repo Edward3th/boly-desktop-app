@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 4,
-	"VersionName": "0.4.0",
+	"Version": 5,
+	"VersionName": "0.4.1",
 	"FriendlyName": "Boly SDK",
 	"Description": "Licencia (heartbeat) y LumenAI para juegos publicados en Boly. Reemplaza al ValidationSubsystem (ParamsCatcher).",
 	"Category": "Boly",

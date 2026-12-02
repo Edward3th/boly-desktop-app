@@ -16,8 +16,8 @@ extends Node
 ## Por que termino la sesion. El SDK cierra el juego justo despues de avisar.
 enum EndReason {
 	MISSING_KEY,  ## Build lanzado sin -key (no vino desde la app de Boly).
-	REJECTED,     ## 403 (reemplazada, expirada, sin acceso) o fallo la validacion inicial.
-	UNREACHABLE,  ## 4 heartbeats seguidos sin respuesta valida.
+	REJECTED,     ## 403: sesion reemplazada, expirada o sin acceso.
+	UNREACHABLE,  ## 4 heartbeats seguidos sin respuesta valida, tambien al abrir.
 }
 
 ## Se emite una vez, con el primer heartbeat valido (o de inmediato en el editor).
@@ -30,7 +30,7 @@ signal achievement_unlocked(api_name: String, current: int, target: int)
 ## Llego el estado de los logros desde el servidor, al iniciar la sesion.
 signal achievements_synced
 
-const VERSION := "0.4.0"
+const VERSION := "0.4.1"
 ## Escena que se carga cuando la sesion queda lista ("" = ninguna). Equivale al
 ## flujo AuthScene -> MainGame del ParamsCatcher.
 const SETTING_SCENE_ON_READY := "boly/scene_on_ready"
@@ -42,6 +42,8 @@ const _MAX_CONSECUTIVE_FAILURES := 4
 const _MAX_BATCH := 50
 ## Una peticion colgada cuenta como fallo en vez de detener el heartbeat.
 const _REQUEST_TIMEOUT_SECONDS := 15.0
+## El texto de error de un aviso a la app se corta a este largo.
+const _MAX_NOTICE_ERROR := 200
 
 ## true desde el primer heartbeat valido (o de inmediato en el editor).
 var is_ready := false
@@ -77,7 +79,13 @@ var _events_dir := ""
 var _first_validation := true
 var _consecutive_failures := 0
 var _ending := false
+# La ultima respuesta fallida, para los avisos a la app (spec §5.2).
+var _last_status := 0
+var _last_error := ""
 var _http: HTTPRequest
+# El periodico parte con el primer 200; el otro reintenta la validacion inicial.
+var _heartbeat_timer: Timer
+var _retry_timer: Timer
 var _server_unix_at_sync := -1.0
 var _ticks_at_sync := 0
 
@@ -123,16 +131,21 @@ func _ready() -> void:
 	_achievements_http.timeout = _REQUEST_TIMEOUT_SECONDS
 	add_child(_achievements_http)
 
+	_heartbeat_timer = _new_realtime_timer(_heartbeat_seconds, false)
+	_retry_timer = _new_realtime_timer(1.0, true)
+	_send_heartbeat()
+
+
+func _new_realtime_timer(wait_time: float, one_shot: bool) -> Timer:
 	var timer := Timer.new()
-	timer.wait_time = _heartbeat_seconds
-	timer.autostart = true
+	timer.wait_time = wait_time
+	timer.one_shot = one_shot
 	# Tiempo real aunque cambie Engine.time_scale (propiedad de Godot 4.2+).
 	if "ignore_time_scale" in timer:
 		timer.ignore_time_scale = true
 	timer.timeout.connect(_send_heartbeat)
 	add_child(timer)
-
-	_send_heartbeat()
+	return timer
 
 
 ## Hora del servidor en segundos Unix (UTC), corregida con el reloj local desde
@@ -382,29 +395,50 @@ func _apply_results(batch: Array, text: String) -> void:
 		achievement_unlocked.emit(api_name, state["current"], state["target"])
 
 
-# Un archivo JSON por desbloqueo en la carpeta de -boly_events_dir: primero
-# .tmp y despues renombrado, asi la app nunca lee uno a medias. Sin carpeta
-# no se escribe nada, y un error de disco nunca afecta al juego.
-func _write_app_notice(api_name: String, state: Dictionary) -> void:
+# Avisos para la app de Boly en la carpeta de -boly_events_dir (spec §5.1 y
+# §5.2): un archivo JSON por aviso, primero .tmp y despues renombrado, asi la
+# app nunca lee uno a medias. Sin carpeta no se escribe nada, y un error de
+# disco nunca afecta al juego.
+func _write_notice(notice: Dictionary) -> void:
 	if _events_dir == "" or not DirAccess.dir_exists_absolute(_events_dir):
 		return
+	notice["ts"] = Time.get_datetime_string_from_system(true) + "Z"
 	var file_name := _new_uuid().replace("-", "")
 	var tmp_path := _events_dir.path_join(file_name + ".json.tmp")
 	var file := FileAccess.open(tmp_path, FileAccess.WRITE)
 	if file == null:
-		push_warning("[Boly] No se pudo avisar a la app del logro %s." % api_name)
+		push_warning("[Boly] No se pudo avisar a la app (%s)." % notice["type"])
 		return
-	file.store_string(JSON.stringify({
+	file.store_string(JSON.stringify(notice))
+	file.close()
+	if DirAccess.rename_absolute(tmp_path, _events_dir.path_join(file_name + ".json")) != OK:
+		DirAccess.remove_absolute(tmp_path)
+		push_warning("[Boly] No se pudo avisar a la app (%s)." % notice["type"])
+
+
+# Logro recien desbloqueado, para el aviso tipo Steam de la app.
+func _write_app_notice(api_name: String, state: Dictionary) -> void:
+	_write_notice({
 		"type": "achievement_unlocked",
 		"api_name": api_name,
 		"current": state["current"],
 		"target": state["target"],
-		"ts": Time.get_datetime_string_from_system(true) + "Z",
-	}))
-	file.close()
-	if DirAccess.rename_absolute(tmp_path, _events_dir.path_join(file_name + ".json")) != OK:
-		DirAccess.remove_absolute(tmp_path)
-		push_warning("[Boly] No se pudo avisar a la app del logro %s." % api_name)
+	})
+
+
+# Heartbeat fallido o motivo del cierre, para el registro de errores de la app.
+func _write_session_notice(type: String, reason: String) -> void:
+	_write_notice({
+		"type": type,
+		"reason": reason,
+		"http_status": _last_status,
+		"error": _last_error,
+		"failures": _consecutive_failures,
+		"ready": is_ready,
+		"seconds": Time.get_ticks_msec() / 1000,
+		"session_id": session_id,
+		"sdk": "godot/" + VERSION,
+	})
 
 
 func _set_state(api_name: String, current, target, unlocked: bool) -> void:
@@ -521,24 +555,50 @@ func _on_request_completed(result: int, response_code: int, _headers: PackedStri
 		_apply_response(body.get_string_from_utf8())
 		if _first_validation:
 			_first_validation = false
+			_heartbeat_timer.start()
 			_become_ready()
 		elif not _pending.is_empty():
 			# Hay red y sesion: buen momento para reintentar lo pendiente.
 			_schedule_flush()
 		return
 
-	# 403 = sesion invalida / reemplazada / expirada / sin acceso. Si falla la
-	# validacion inicial tampoco hay sesion que iniciar.
-	if response_code == 403 or _first_validation:
-		push_error("[Boly] Sesion rechazada (%d)." % response_code)
+	_last_status = response_code
+	_last_error = _describe_failure(result, response_code, body)
+
+	# 403 = sesion invalida / reemplazada / expirada / sin acceso.
+	if response_code == 403:
+		push_error("[Boly] Sesion rechazada (403): %s" % _last_error)
 		_end_session(EndReason.REJECTED)
 		return
 
-	# Fallo transitorio (429, 5xx, red): se toleran varios seguidos.
+	# Fallo transitorio (400, 429, 5xx, red): se toleran varios seguidos,
+	# tambien en la validacion inicial.
 	_consecutive_failures += 1
-	push_warning("[Boly] Heartbeat fallido %d/%d (%d)." % [_consecutive_failures, _MAX_CONSECUTIVE_FAILURES, response_code])
+	push_warning("[Boly] Heartbeat fallido %d/%d (%d): %s" % [_consecutive_failures, _MAX_CONSECUTIVE_FAILURES, response_code, _last_error])
+	_write_session_notice("heartbeat_failed", "")
 	if _consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
 		_end_session(EndReason.UNREACHABLE)
+	elif _first_validation:
+		# En una sala con muchos alumnos la red puede fallar justo al abrir: se
+		# reintenta a los 2, 4 y 8 s, mas un azar de hasta 1 s para que un curso
+		# entero no reintente a la vez (spec §3, regla 1).
+		_retry_timer.start(pow(2.0, clampi(_consecutive_failures, 1, 3)) + randf())
+
+
+# El cuerpo de la respuesta (el API explica ahi un 403), o el error de red si
+# no hubo respuesta.
+func _describe_failure(result: int, response_code: int, body: PackedByteArray) -> String:
+	var text := body.get_string_from_utf8() if response_code > 0 else ""
+	if text == "":
+		match result:
+			HTTPRequest.RESULT_CANT_CONNECT: text = "cant_connect"
+			HTTPRequest.RESULT_CANT_RESOLVE: text = "cant_resolve"
+			HTTPRequest.RESULT_CONNECTION_ERROR: text = "connection_error"
+			HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR: text = "tls_handshake_error"
+			HTTPRequest.RESULT_NO_RESPONSE: text = "no_response"
+			HTTPRequest.RESULT_TIMEOUT: text = "timeout"
+			_: text = "result_%d" % result
+	return text.left(_MAX_NOTICE_ERROR)
 
 
 func _apply_response(text: String) -> void:
@@ -587,5 +647,11 @@ func _end_session(reason: EndReason) -> void:
 	if _ending:
 		return
 	_ending = true
+	var codes := {
+		EndReason.MISSING_KEY: "missing_key",
+		EndReason.REJECTED: "rejected",
+		EndReason.UNREACHABLE: "unreachable",
+	}
+	_write_session_notice("session_ended", codes[reason])
 	session_ended.emit(reason)
 	get_tree().quit()

@@ -8,13 +8,13 @@
 //   boly_on_session_ended(function(_razon) { guardar_partida(); });
 //   boly_achievement_unlock(BOLY_ACH_NIVEL_5_COMPLETO);
 
-#macro BOLY_VERSION "0.4.0"
+#macro BOLY_VERSION "0.4.1"
 
 // Por que termino la sesion. El SDK cierra el juego justo despues de avisar.
 enum BOLY_END_REASON {
     MISSING_KEY,  // Build lanzado sin -key (no vino desde la app de Boly).
-    REJECTED,     // 403 (reemplazada, expirada, sin acceso) o fallo la validacion inicial.
-    UNREACHABLE   // 4 heartbeats seguidos sin respuesta valida.
+    REJECTED,     // 403: sesion reemplazada, expirada o sin acceso.
+    UNREACHABLE   // 4 heartbeats seguidos sin respuesta valida, tambien al abrir.
 }
 
 // Estado compartido. Se inicializa al arrancar el juego, antes de la primera room.
@@ -418,37 +418,58 @@ function __boly_call_unlocked(_names) {
     }
 }
 
-// Un archivo JSON por desbloqueo en la carpeta de -boly_events_dir: primero
-// .tmp y despues renombrado, asi la app nunca lee uno a medias. Sin carpeta no
-// se escribe nada, y un error nunca afecta al juego.
+// Avisos para la app de Boly en la carpeta de -boly_events_dir (spec §5.1 y
+// §5.2): un archivo JSON por aviso, primero .tmp y despues renombrado, asi la
+// app nunca lee uno a medias. Sin carpeta no se escribe nada, y un error nunca
+// afecta al juego.
 //
 // En Windows, GameMaker solo deja escribir fuera del area de guardado con
 // "Disable file system sandbox" activado (Game Options > Windows > General).
-// Con el sandbox activo la carpeta no se ve y el aviso simplemente no sale.
-function __boly_write_app_notice(_api_name, _state) {
+// Con el sandbox activo la carpeta no se ve y los avisos simplemente no salen.
+function __boly_write_notice(_notice) {
     var _dir = global.__boly.events_dir;
     if (_dir == "" || !directory_exists(_dir)) return;
     try {
+        _notice.ts = __boly_utc_iso8601();
         var _name = string_replace_all(__boly_new_uuid(), "-", "");
         var _last = string_char_at(_dir, string_length(_dir));
         var _base = (_last == "\\" || _last == "/") ? _dir : _dir + "\\";
         var _tmp = _base + _name + ".json.tmp";
         var _file = file_text_open_write(_tmp);
         if (_file < 0) return;
-        file_text_write_string(_file, json_stringify({
-            type: "achievement_unlocked",
-            api_name: _api_name,
-            current: _state.current,
-            target: _state.target,
-            ts: __boly_utc_iso8601()
-        }));
+        file_text_write_string(_file, json_stringify(_notice));
         file_text_close(_file);
         if (!file_rename(_tmp, _base + _name + ".json")) {
             file_delete(_tmp);
         }
     } catch (_e) {
-        show_debug_message("[Boly] No se pudo avisar a la app del logro " + string(_api_name) + ".");
+        show_debug_message("[Boly] No se pudo avisar a la app (" + string(_notice.type) + ").");
     }
+}
+
+// Logro recien desbloqueado, para el aviso tipo Steam de la app.
+function __boly_write_app_notice(_api_name, _state) {
+    __boly_write_notice({
+        type: "achievement_unlocked",
+        api_name: _api_name,
+        current: _state.current,
+        target: _state.target
+    });
+}
+
+// Heartbeat fallido o motivo del cierre, para el registro de errores de la app.
+function __boly_write_session_notice(_type, _reason, _status, _error, _failures) {
+    __boly_write_notice({
+        type: _type,
+        reason: _reason,
+        http_status: _status,
+        error: _error,
+        failures: _failures,
+        ready: global.__boly.ready,
+        seconds: current_time div 1000,
+        session_id: global.__boly.session_id,
+        sdk: "gamemaker/" + BOLY_VERSION
+    });
 }
 
 // "2026-10-17T12:00:00Z"

@@ -12,9 +12,9 @@ enum class EBolyEndReason : uint8
 {
 	// Build lanzado sin -key (no vino desde la app de Boly).
 	MissingKey,
-	// 403 (reemplazada, expirada, sin acceso) o fallo la validacion inicial.
+	// 403: sesion reemplazada, expirada o sin acceso.
 	Rejected,
-	// 4 heartbeats seguidos sin respuesta valida.
+	// 4 heartbeats seguidos sin respuesta valida, tambien al abrir.
 	Unreachable
 };
 
@@ -39,7 +39,7 @@ class BOLYSDK_API UBolySubsystem : public UGameInstanceSubsystem
 	GENERATED_BODY()
 
 public:
-	static constexpr const TCHAR* SdkVersion = TEXT("0.4.0");
+	static constexpr const TCHAR* SdkVersion = TEXT("0.4.1");
 
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
@@ -160,6 +160,13 @@ private:
 	bool bEnding = false;
 	int32 ConsecutiveFailures = 0;
 	float TimeSinceLastBeat = 0.0f;
+	// Espera hasta el proximo heartbeat: HeartbeatSeconds, o menos mientras se
+	// reintenta la validacion inicial.
+	float NextBeatSeconds = 60.0f;
+	double StartSeconds = 0.0;
+	// La ultima respuesta fallida, para los avisos a la app (spec §5.2).
+	int32 LastStatus = 0;
+	FString LastError;
 
 	bool bHasServerTime = false;
 	FDateTime ServerTimeAtSync;
@@ -202,6 +209,8 @@ private:
 	void LoadPending();
 	void SavePending() const;
 	void WriteAppNotice(const FString& ApiName, int32 Current, int32 Target) const;
+	void WriteSessionNotice(const TCHAR* Type, const TCHAR* Reason) const;
+	void WriteNoticeFile(const FString& Json, const FString& What) const;
 	bool IsTestAchievementAllowed() const;
 
 	void ParseCommandLine();

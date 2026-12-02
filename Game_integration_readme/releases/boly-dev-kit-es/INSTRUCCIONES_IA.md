@@ -28,7 +28,9 @@ del kit. Síguelo en orden.
 La app de escritorio de Boly abre el juego con `-game_id <n> -key <hex>`. El SDK
 lee esos argumentos, valida la sesión contra el API de Boly, envía un heartbeat
 cada ~60 s y **cierra el juego** si la sesión es revocada (otro equipo abrió la
-misma cuenta, se perdió el acceso o no hay conexión). Se inicia solo antes de la
+misma cuenta, se perdió el acceso o no hay conexión). Si la red falla justo al
+abrir, reintenta antes de cerrar, y le avisa a la app de Boly de cada falla y
+del motivo del cierre. Se inicia solo antes de la
 primera escena y sobrevive a los cambios de escena. Dentro del editor, sin
 `-key`, no contacta a Boly y queda listo de inmediato.
 
@@ -257,14 +259,15 @@ Desde la carpeta del kit (PowerShell):
 - Tarda ~1-2 minutos. El juego se abre y se cierra varias veces: es normal.
 - El código de salida es `0` solo si todo pasa. Con `--json`, revisa `passed` y
   cada `checks[].status` (`pass`, `fail`, `warn`).
-- Los 8 escenarios: sesión válida, 403 → cerrar, un fallo de red tolerado, fallos
+- Los 9 escenarios: sesión válida, 403 → cerrar, un fallo de red tolerado, fallos
   repetidos → cerrar, sin `-key` → cerrar sin enviar nada, logros (el
   verificador desbloquea un logro de prueba y comprueba el reintento; no hay que
   programar nada para eso) y el manifiesto `boly/achievements.json` junto al
   `.exe` (se marca SKIP si el juego no declara sus logros en la build), y
-  guardado por alumno (WARN para rutas que requieren revisión). Un
-  `WARN` en el escenario 6 indica un SDK anterior sin logros: vuelve a copiar
-  el SDK del kit.
+  guardado por alumno (WARN para rutas que requieren revisión), y el reintento
+  del primer heartbeat. Un `WARN` en el escenario 6 indica un SDK anterior sin
+  logros, y uno en los escenarios 2, 4 o 9, un SDK anterior a 0.4.1: vuelve a
+  copiar el SDK del kit.
 
 | Resultado | Causa probable | Qué hacer |
 |---|---|---|

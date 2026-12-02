@@ -33,11 +33,13 @@ request_id = -1;
 if (ending) exit;
 
 var _code = async_load[? "http_status"];
+if (is_undefined(_code)) _code = 0;
 if (async_load[? "status"] == 0 && _code == 200) {
     consecutive_failures = 0;
     __boly_apply_response(async_load[? "result"]);
     if (first_validation) {
         first_validation = false;
+        time_source_start(heartbeat_ts);
         __boly_become_ready(room_on_ready);
         ach_start();
         if (test_achievement_allowed()) boly_achievement_unlock(test_achievement);
@@ -48,4 +50,7 @@ if (async_load[? "status"] == 0 && _code == 200) {
     exit;
 }
 
-on_heartbeat_failed(_code);
+// El cuerpo de la respuesta (el API explica ahi un 403), o el error de red.
+var _result = async_load[? "result"];
+var _error = (async_load[? "status"] < 0 || is_undefined(_result) || string(_result) == "") ? "network_error" : string(_result);
+if (!on_heartbeat_failed(_code, _error) && first_validation) schedule_first_retry();

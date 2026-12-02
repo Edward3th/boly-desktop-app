@@ -8,10 +8,11 @@ namespace Boly
     {
         // Build lanzado sin -key (no vino desde la app de Boly).
         MissingKey,
-        // El servidor rechazo la sesion: otro equipo la reemplazo, expiro o se
-        // perdio el acceso (403), o fallo la validacion inicial.
+        // El servidor rechazo la sesion (403): otro equipo la reemplazo, expiro
+        // o se perdio el acceso.
         Rejected,
-        // 4 heartbeats seguidos sin respuesta valida (sin conexion, 5xx, 429).
+        // 4 heartbeats seguidos sin respuesta valida (sin conexion, 5xx, 429),
+        // tambien al abrir el juego.
         Unreachable
     }
 
@@ -47,7 +48,7 @@ namespace Boly
     //   BolySDK.Achievements.Unlock(BolyAchievements.NIVEL_5_COMPLETO);
     public static partial class BolySDK
     {
-        public const string Version = "0.4.0";
+        public const string Version = "0.4.1";
 
         // Valor del header X-Boly-SDK que acompana cada peticion.
         internal const string SdkHeader = "unity/" + Version;

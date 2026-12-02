@@ -34,6 +34,9 @@ namespace Boly
         bool firstValidation = true;
         int consecutiveFailures;
         bool ending;
+        // La ultima respuesta fallida, para los avisos a la app (spec §5.2).
+        int lastStatus;
+        string lastError = "";
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         static void Bootstrap()
@@ -78,11 +81,20 @@ namespace Boly
 
             Achievements = new BolyAchievementQueue(this, launch.ApiBase, launch.GameId, launch.Key);
 
-            // Validacion inicial y luego heartbeat periodico. WaitForSecondsRealtime
-            // (no WaitForSeconds): el heartbeat debe seguir aunque el juego pause
-            // con Time.timeScale = 0; si se congela, la sesion expira en el
-            // servidor (TTL 5 min) y el juego se cierra.
+            // Validacion inicial. Un 403 cierra el juego; un fallo transitorio se
+            // reintenta pronto, porque en una sala con muchos alumnos la red
+            // puede fallar justo al abrir (spec §3, regla 1).
             yield return Heartbeat();
+            while (firstValidation && !ending)
+            {
+                yield return new WaitForSecondsRealtime(FirstRetryDelay());
+                if (!ending) yield return Heartbeat();
+            }
+
+            // Heartbeat periodico. WaitForSecondsRealtime (no WaitForSeconds):
+            // debe seguir aunque el juego pause con Time.timeScale = 0; si se
+            // congela, la sesion expira en el servidor (TTL 5 min) y el juego
+            // se cierra.
             while (!ending)
             {
                 yield return new WaitForSecondsRealtime(launch.HeartbeatSeconds);
@@ -122,21 +134,23 @@ namespace Boly
                     yield break;
                 }
 
-                long code = request.responseCode;
+                lastStatus = (int)request.responseCode;
+                lastError = Describe(request);
 
                 // 403 = sesion invalida / reemplazada / expirada / sin acceso.
-                // Si falla la validacion inicial tampoco hay sesion que iniciar.
-                if (code == 403 || firstValidation)
+                if (lastStatus == 403)
                 {
-                    Debug.LogError("[Boly] Sesion rechazada (" + code + "): " + request.error);
+                    Debug.LogError("[Boly] Sesion rechazada (403): " + lastError);
                     EndSession(BolyEndReason.Rejected);
                     yield break;
                 }
 
-                // Fallo transitorio (429, 5xx, red): una conexion inestable puede
-                // perder 1-2 latidos sin estar caida, asi que se toleran varios.
+                // Fallo transitorio (400, 429, 5xx, red): una conexion inestable
+                // puede perder 1-2 latidos sin estar caida, asi que se toleran
+                // varios, tambien en la validacion inicial.
                 consecutiveFailures++;
-                Debug.LogWarning("[Boly] Heartbeat fallido " + consecutiveFailures + "/" + MaxConsecutiveFailures + " (" + code + "): " + request.error);
+                Debug.LogWarning("[Boly] Heartbeat fallido " + consecutiveFailures + "/" + MaxConsecutiveFailures + " (" + lastStatus + "): " + lastError);
+                WriteSessionNotice("heartbeat_failed", null);
                 if (consecutiveFailures >= MaxConsecutiveFailures)
                 {
                     EndSession(BolyEndReason.Unreachable);
@@ -192,10 +206,56 @@ namespace Boly
             }
         }
 
+        // Espera antes de reintentar el primer heartbeat: 2, 4 y 8 s, mas un
+        // azar de hasta 1 s para que un curso entero no reintente a la vez.
+        float FirstRetryDelay()
+        {
+            return (1 << Mathf.Clamp(consecutiveFailures, 1, 3)) + UnityEngine.Random.value;
+        }
+
+        // El cuerpo de la respuesta (el API explica ahi un 403), o el error de
+        // red si no hubo respuesta.
+        static string Describe(UnityWebRequest request)
+        {
+            string text = request.responseCode > 0 && request.downloadHandler != null
+                ? request.downloadHandler.text
+                : null;
+            if (string.IsNullOrEmpty(text)) text = request.error ?? "";
+            return text.Length > BolyAppNotice.MaxErrorLength ? text.Substring(0, BolyAppNotice.MaxErrorLength) : text;
+        }
+
+        static string ReasonCode(BolyEndReason reason)
+        {
+            switch (reason)
+            {
+                case BolyEndReason.MissingKey: return "missing_key";
+                case BolyEndReason.Rejected: return "rejected";
+                default: return "unreachable";
+            }
+        }
+
+        // Avisa a la app de un heartbeat fallido o del cierre (spec §5.2), para
+        // su registro de errores.
+        void WriteSessionNotice(string type, string reason)
+        {
+            BolyAppNotice.WriteSession(launch.EventsDir, new BolyAppNotice.SessionNotice
+            {
+                type = type,
+                reason = reason,
+                http_status = lastStatus,
+                error = lastError,
+                failures = consecutiveFailures,
+                ready = BolySDK.IsReady,
+                seconds = (int)Time.realtimeSinceStartup,
+                session_id = BolySDK.Session.SessionId
+            });
+        }
+
         void EndSession(BolyEndReason reason)
         {
             if (ending) return;
             ending = true;
+            WriteSessionNotice("session_ended", ReasonCode(reason));
             BolySDK.NotifySessionEnded(reason);
 #if UNITY_EDITOR
             UnityEditor.EditorApplication.isPlaying = false;

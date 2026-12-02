@@ -22,6 +22,9 @@ first_validation = true;
 consecutive_failures = 0;
 ending = false;
 request_id = -1;
+// La ultima respuesta fallida, para los avisos a la app (spec §5.2).
+last_status = 0;
+last_error = "";
 
 // Logros: una peticion a la vez, aparte del heartbeat.
 ach_request_id = -1;
@@ -58,18 +61,22 @@ for (var _i = 1; _i < _n; _i++) {
     }
 }
 
-// Registra un heartbeat fallido. Devuelve true si cerro la sesion.
-on_heartbeat_failed = function(_code) {
-    // 403 = sesion invalida / reemplazada / expirada / sin acceso. Si falla la
-    // validacion inicial tampoco hay sesion que iniciar.
-    if (_code == 403 || first_validation) {
-        show_debug_message("[Boly] Sesion rechazada (" + string(_code) + ").");
+// Registra un heartbeat fallido. _error: el cuerpo de la respuesta, o el
+// error de red si no hubo respuesta. Devuelve true si cerro la sesion.
+on_heartbeat_failed = function(_code, _error) {
+    last_status = _code;
+    last_error = string_copy(_error, 1, 200);
+    // 403 = sesion invalida / reemplazada / expirada / sin acceso.
+    if (_code == 403) {
+        show_debug_message("[Boly] Sesion rechazada (403): " + last_error);
         end_session(BOLY_END_REASON.REJECTED);
         return true;
     }
-    // Fallo transitorio (429, 5xx, red): se toleran varios seguidos.
+    // Fallo transitorio (400, 429, 5xx, red): se toleran varios seguidos,
+    // tambien en la validacion inicial.
     consecutive_failures += 1;
-    show_debug_message("[Boly] Heartbeat fallido " + string(consecutive_failures) + "/4 (" + string(_code) + ").");
+    show_debug_message("[Boly] Heartbeat fallido " + string(consecutive_failures) + "/4 (" + string(_code) + "): " + last_error);
+    __boly_write_session_notice("heartbeat_failed", "", last_status, last_error, consecutive_failures);
     if (consecutive_failures >= 4) {
         end_session(BOLY_END_REASON.UNREACHABLE);
         return true;
@@ -84,7 +91,7 @@ send_heartbeat = function() {
     // intervalo cuenta como fallo, y su respuesta tardia se ignora.
     if (request_id != -1) {
         request_id = -1;
-        if (on_heartbeat_failed(0)) return;
+        if (on_heartbeat_failed(0, "timeout")) return;
     }
     var _headers = ds_map_create();
     ds_map_add(_headers, "Content-Type", "application/json");
@@ -94,9 +101,34 @@ send_heartbeat = function() {
     ds_map_destroy(_headers);
 };
 
+// Validacion inicial. http_request no tiene timeout: sin respuesta en 15 s
+// cuenta como fallo y se reintenta. Cada plazo revisa solo su propia peticion.
+first_heartbeat = function() {
+    if (ending || !first_validation) return;
+    send_heartbeat();
+    call_later(15, time_source_units_seconds, method({ boly: id, sent: request_id }, function() {
+        boly.first_timeout(sent);
+    }));
+};
+
+first_timeout = function(_sent) {
+    if (ending || !first_validation || request_id == -1 || request_id != _sent) return;
+    request_id = -1;
+    if (!on_heartbeat_failed(0, "timeout")) schedule_first_retry();
+};
+
+// En una sala con muchos alumnos la red puede fallar justo al abrir: la
+// validacion inicial se reintenta a los 2, 4 y 8 s, mas un azar de hasta 1 s
+// para que un curso entero no reintente a la vez (spec §3, regla 1).
+schedule_first_retry = function() {
+    call_later(power(2, clamp(consecutive_failures, 1, 3)) + random(1), time_source_units_seconds, first_heartbeat);
+};
+
 end_session = function(_reason) {
     if (ending) return;
     ending = true;
+    var _codes = ["missing_key", "rejected", "unreachable"];
+    __boly_write_session_notice("session_ended", _codes[_reason], last_status, last_error, consecutive_failures);
     __boly_end_session(_reason);
 };
 
@@ -184,8 +216,7 @@ if (key == "") {
     exit;
 }
 
-// Validacion inicial y heartbeat periodico sobre un time source GLOBAL (no
-// depende de la room). Repite indefinidamente (-1).
-send_heartbeat();
+// Heartbeat periodico sobre un time source GLOBAL (no depende de la room).
+// Repite indefinidamente (-1) y parte con el primer 200 (ver Async HTTP).
 heartbeat_ts = time_source_create(time_source_global, heartbeat_seconds, time_source_units_seconds, send_heartbeat, [], -1);
-time_source_start(heartbeat_ts);
+first_heartbeat();
