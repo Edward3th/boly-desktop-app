@@ -71,10 +71,10 @@ copy in `sdk/` (see [Building the kit](#building-the-kit)).
 
 | Engine | In the kit | Goes to | Status |
 |---|---|---|---|
-| Unity 2021.3+ | `sdk/unity/cl.boly.sdk` | `Packages/cl.boly.sdk` | 0.4.0, per-learner saves and preferences; tested in Unity 2021.3.40f1 and 6000 |
-| Godot 4 | `sdk/godot/addons/boly_sdk` | `res://addons/boly_sdk` + enable the plugin | 0.4.0, per-learner saves; not yet run in the engine |
-| Unreal 5 | `sdk/unreal/BolySDK` | `Plugins/BolySDK` | 0.4.0, per-learner saves and slots; not yet compiled |
-| GameMaker 2024+ | `sdk/gamemaker/` | script `boly_sdk` + persistent `obj_boly` in the first room | 0.4.0, per-learner saves; not yet run in the engine |
+| Unity 2021.3+ | `sdk/unity/cl.boly.sdk` | `Packages/cl.boly.sdk` | 0.4.1, per-learner saves and preferences; tested in Unity 2021.3.40f1 (0.4.0 also in 6000) |
+| Godot 4 | `sdk/godot/addons/boly_sdk` | `res://addons/boly_sdk` + enable the plugin | 0.4.1, per-learner saves; tested in Godot 4.7.2 (Windows export) |
+| Unreal 5 | `sdk/unreal/BolySDK` | `Plugins/BolySDK` | 0.4.1, per-learner saves and slots; not yet compiled |
+| GameMaker 2024+ | `sdk/gamemaker/` | script `boly_sdk` + persistent `obj_boly` in the first room | 0.4.1, per-learner saves; not yet run in the engine |
 
 Each engine folder has a `README.md` with setup and API. The old per-engine
 `ParamsCatcher` scripts are in [`legacy-paramscatcher/`](./legacy-paramscatcher/)
@@ -244,8 +244,13 @@ alone, remove the token:
 ### Contract the SDK follows (full spec: boly-sdk `spec/PROTOCOL.md`)
 - Read `-game_id` and `-key`; **do not** read or require `-token`.
 - POST `{ game_id, key }` to the heartbeat URL with **no** `Authorization` header.
-- Heartbeat every ~60 s; on first success enter gameplay; on `403` / repeated
-  failure, **quit**.
+- Heartbeat every ~60 s; on first success enter gameplay; on `403` / 4
+  failures in a row, **quit**. A failed first heartbeat is retried after 2, 4
+  and 8 s (SDK 0.4.1+): when a whole class opens its games on one connection,
+  the first request is the one most likely to fail.
+- Before quitting, and on each failed heartbeat, the SDK drops a notice in the
+  `-boly_events_dir` folder so the Boly app can log why the game closed
+  (SDK 0.4.1+).
 - The heartbeat object must persist across scene/level changes.
 
 ---
@@ -256,7 +261,7 @@ alone, remove the token:
 CLI in [`verifier/`](./verifier/). It runs a local fake of the validate endpoint,
 launches your build pointed at it, and checks the whole heartbeat contract
 (request shape, no `Authorization` header, steady cadence, quit-on-`403`,
-transient tolerance) in seconds — so you can confirm the integration **before**
+transient tolerance, a retried first heartbeat) in seconds — so you can confirm the integration **before**
 uploading the build on the dev dashboard.
 
 Game developers run the prebuilt binary — no Node, no setup. `boly-verify-win.exe`

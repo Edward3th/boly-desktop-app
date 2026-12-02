@@ -107,6 +107,7 @@ Scenarios:
   6  Achievements — reported, retried, never counted twice
   7  boly/achievements.json next to the executable (if the build declares achievements)
   8  Saved games — inspect writes after running as two learners (WARN only)
+  9  First heartbeat retried — one 5xx when the game opens must not end it
 
 Exit code is 0 only if every selected scenario passes.
 

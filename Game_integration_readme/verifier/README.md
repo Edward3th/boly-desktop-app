@@ -15,13 +15,14 @@ header, not quitting on `403`, or quitting on the first network hiccup.
 | # | Scenario | Confirms |
 |---|----------|----------|
 | 1 | Valid session | Reads `-game_id`/`-key`, POSTs `{game_id, key}` JSON to `/v1/validate/validate`, `Content-Type: application/json`, **no** `Authorization` header, and keeps heartbeating at a steady cadence (survives the scene load). Also reports whether the build sends `X-Boly-SDK` — a `WARN` (not a failure) for ParamsCatcher scripts, which don't |
-| 2 | 403 → quit | The game exits when the server returns `403` (session superseded / access lost) |
+| 2 | 403 → quit | The game exits when the server returns `403` (session superseded / access lost). With a temporary `-boly_events_dir`, Boly SDK 0.4.1+ must leave a `session_ended` notice with reason `rejected` (`WARN` for older SDKs) |
 | 3 | Transient tolerated | One `5xx`/network failure does **not** kill the game; it recovers |
-| 4 | Repeated failures → quit | The game exits after ~2 consecutive failures |
+| 4 | Repeated failures → quit | The game exits after ~2 consecutive failures. Boly SDK 0.4.1+ must leave one `heartbeat_failed` notice per failure and a `session_ended` notice with reason `unreachable` (`WARN` for older SDKs) |
 | 5 | Missing `-key` | The game refuses to start and sends no heartbeat |
 | 6 | Achievements (Boly SDK 0.2+) | Launched with the test-only `-boly_test_achievement BOLY_VERIFIER_TEST`, the game syncs (`GET /v1/lumen/achievements`), reports the unlock with `X-Boly-Game-Id`/`X-Boly-Key` and a `client_event_id`, retries it with the **same** id after a `500`, and keeps playing. `SKIP` for ParamsCatcher scripts; `WARN` for SDK versions without achievements. It also passes a temporary `-boly_events_dir` and expects the unlock notice file the Boly app turns into its popup (`WARN` for SDKs older than 0.3) |
 | 7 | Achievement manifest | If `boly/achievements.json` sits next to the executable, checks it and its icons with the same rules and issue codes as the Boly API on upload (`SKIP` when there is none). Scenario 6 also warns when the game reports an `api_name` the manifest doesn't declare |
 | 8 | Saved games by learner | Runs with two different mock `learner_id` values, scans AppData and the build folder for changed files, and checks Unity PlayerPrefs when `app.info` is available. Files outside Boly save folders are `WARN`, since logs and video settings can be legitimate. Play far enough to trigger a save |
+| 9 | First heartbeat retried | The first heartbeat gets a `500`, then `200`s: the game must retry it and keep running, since a whole class opening its games on one connection makes the first request the one most likely to fail. `WARN` for builds older than Boly SDK 0.4.1, which quit |
 
 ## Requirements on the build
 

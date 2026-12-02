@@ -1,6 +1,6 @@
 'use strict'
 
-// The five verification scenarios. Each launches a fresh game instance against
+// The verification scenarios. Each launches a fresh game instance against
 // the local mock, drives a specific response sequence, and returns a list of
 // PASS/FAIL checks mapping back to the heartbeat contract.
 
@@ -201,6 +201,7 @@ async function scenario403(ctx) {
   server.setResponder((i) => (i === 0 ? ok200 : deny403))
   const port = await server.start(ctx.port)
   const key = makeKey()
+  const eventsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'boly-events-'))
   const { child, state } = launchGame({
     gamePath: ctx.gamePath,
     launcher: ctx.launcher,
@@ -208,11 +209,14 @@ async function scenario403(ctx) {
     key,
     port,
     heartbeat: ctx.heartbeat,
+    extraArgs: ['-boly_events_dir', eventsDir],
   })
 
   const exited = await waitForExit(state, (ctx.intervalSec * 3 + 6) * 1000)
+  const notices = await waitForNotices(eventsDir, exited ? 1000 : 0)
   killGame(child)
   await server.stop()
+  fs.rmSync(eventsDir, { recursive: true, force: true })
 
   const fatal = fatalIfSpawnError(state, title)
   if (fatal) return fatal
@@ -236,6 +240,7 @@ async function scenario403(ctx) {
           'process was still running — it MUST exit when the server returns 403',
         ),
   )
+  if (exited) checks.push(endNoticeCheck(notices, sdkOf(server), 'rejected', 403))
   return result(title, checks)
 }
 
@@ -293,6 +298,7 @@ async function scenarioEscalate(ctx) {
   server.setResponder((i) => (i === 0 ? ok200 : err500))
   const port = await server.start(ctx.port)
   const key = makeKey()
+  const eventsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'boly-events-'))
   const { child, state } = launchGame({
     gamePath: ctx.gamePath,
     launcher: ctx.launcher,
@@ -300,12 +306,15 @@ async function scenarioEscalate(ctx) {
     key,
     port,
     heartbeat: ctx.heartbeat,
+    extraArgs: ['-boly_events_dir', eventsDir],
   })
 
   const exited = await waitForExit(state, (ctx.intervalSec * 4 + 6) * 1000)
   const beatsAtExit = server.beats.length
+  const notices = await waitForNotices(eventsDir, exited ? 1000 : 0)
   killGame(child)
   await server.stop()
+  fs.rmSync(eventsDir, { recursive: true, force: true })
 
   const fatal = fatalIfSpawnError(state, title)
   if (fatal) return fatal
@@ -336,6 +345,74 @@ async function scenarioEscalate(ctx) {
       ),
     )
   }
+  if (exited) {
+    checks.push(endNoticeCheck(notices, sdkOf(server), 'unreachable', 500))
+    checks.push(failureNoticesCheck(notices, sdkOf(server), beatsAtExit - 1))
+  }
+  return result(title, checks)
+}
+
+// ── Scenario 9 ────────────────────────────────────────────────────────────
+// 500, then 200s: a failed FIRST heartbeat must be retried, not end the game.
+// When a whole class opens its games on one connection, the first request is
+// the one most likely to fail (Boly SDK 0.4.1+; older builds quit).
+async function scenarioFirstRetry(ctx) {
+  const title = 'First heartbeat retried (one 5xx when the game opens)'
+  const server = new MockServer()
+  server.setResponder((i) => (i === 0 ? err500 : ok200))
+  const port = await server.start(ctx.port)
+  const key = makeKey()
+  const eventsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'boly-events-'))
+  const { child, state } = launchGame({
+    gamePath: ctx.gamePath,
+    launcher: ctx.launcher,
+    gameId: ctx.gameId,
+    key,
+    port,
+    heartbeat: ctx.heartbeat,
+    extraArgs: ['-boly_events_dir', eventsDir],
+  })
+
+  // The retry comes 2-3 s after the failure, then the normal cadence. A build
+  // that quits on the failure ends the wait.
+  const wantBeats = 3
+  const timeoutMs = (ctx.intervalSec * wantBeats + 12) * 1000
+  await Promise.race([server.waitForBeats(wantBeats, timeoutMs), waitForExit(state, timeoutMs)])
+  const exited = state.exited
+  const notices = await waitForNotices(eventsDir, 1000)
+  killGame(child)
+  await server.stop()
+  fs.rmSync(eventsDir, { recursive: true, force: true })
+
+  const fatal = fatalIfSpawnError(state, title)
+  if (fatal) return fatal
+
+  const sdk = sdkOf(server)
+  const name = 'Retried a failed first heartbeat and started'
+  const checks = []
+  if (!exited && server.beats.length >= wantBeats) {
+    const retryMs = server.beats[1].time - server.beats[0].time
+    checks.push(check(name, 'pass', `retried after ${(retryMs / 1000).toFixed(1)}s, ${server.beats.length} beats, still running`))
+  } else if (exited && server.beats.length <= 1 && sdkOlderThan(sdk, '0.4.1')) {
+    checks.push(
+      check(
+        name,
+        'warn',
+        `${sdk || 'this build'} quits when its first heartbeat fails — a network blip while a class opens its games closes them (update to Boly SDK 0.4.1+)`,
+      ),
+    )
+  } else {
+    checks.push(
+      check(
+        name,
+        'fail',
+        exited
+          ? `the game quit after ${server.beats.length} beat(s) — only a 403 or 4 failures in a row may end it`
+          : `only ${server.beats.length} beat(s); the first heartbeat was not retried`,
+      ),
+    )
+  }
+  if (!exited) checks.push(failureNoticesCheck(notices, sdk, 1))
   return result(title, checks)
 }
 
@@ -664,6 +741,47 @@ async function waitForNotices(dir, timeoutMs) {
   return found
 }
 
+// The X-Boly-SDK header the game sent, or '' (ParamsCatcher scripts)
+function sdkOf(server) {
+  return server.beats.find((b) => b.sdk)?.sdk ?? ''
+}
+
+// SDK 0.4.1+: right before quitting, a session_ended notice with the reason
+// (spec §5.2), which the Boly app files in its error log.
+function endNoticeCheck(notices, sdk, reason, httpStatus) {
+  const name = 'Tells the Boly app why it closed (-boly_events_dir)'
+  const ended = notices.files.map((f) => f.parsed).filter((n) => n?.type === 'session_ended')
+  const notice = ended[0]
+  if (notice && notice.reason === reason && notice.http_status === httpStatus && notices.tmp === 0) {
+    return check(name, 'pass', `session_ended: ${reason}, HTTP ${httpStatus}`)
+  }
+  if (notice) {
+    return check(
+      name,
+      'fail',
+      notices.tmp
+        ? 'a .tmp file was left behind — write it whole, then rename'
+        : `expected reason "${reason}" and http_status ${httpStatus}, got ${JSON.stringify(notice).slice(0, 200)}`,
+    )
+  }
+  if (!sdk) return check(name, 'warn', 'not applicable: the build uses a ParamsCatcher script, not the Boly SDK')
+  if (sdkOlderThan(sdk, '0.4.1')) return check(name, 'warn', `${sdk} predates this notice (update to Boly SDK 0.4.1+)`)
+  return check(name, 'fail', 'no session_ended notice appeared in the -boly_events_dir folder')
+}
+
+// SDK 0.4.1+: one heartbeat_failed notice per transient failure (spec §5.2).
+function failureNoticesCheck(notices, sdk, expected) {
+  const name = 'Tells the Boly app about each failed heartbeat'
+  const failed = notices.files.map((f) => f.parsed).filter((n) => n?.type === 'heartbeat_failed')
+  if (failed.length >= Math.max(1, expected) && failed.every((n) => n.http_status === 500)) {
+    return check(name, 'pass', `${failed.length} heartbeat_failed notice(s)`)
+  }
+  if (failed.length) return check(name, 'fail', `expected ${expected} with http_status 500, got ${JSON.stringify(failed).slice(0, 200)}`)
+  if (!sdk) return check(name, 'warn', 'not applicable: the build uses a ParamsCatcher script, not the Boly SDK')
+  if (sdkOlderThan(sdk, '0.4.1')) return check(name, 'warn', `${sdk} predates this notice (update to Boly SDK 0.4.1+)`)
+  return check(name, 'fail', 'no heartbeat_failed notice appeared in the -boly_events_dir folder')
+}
+
 // "unity/0.2.0" older than "0.3.0"?
 function sdkOlderThan(sdkHeader, version) {
   const m = /\/(\d+)\.(\d+)\.(\d+)/.exec(sdkHeader)
@@ -684,6 +802,7 @@ const SCENARIOS = [
   { id: 6, title: 'Achievements — reported, retried, never counted twice', run: scenarioAchievements },
   { id: 7, title: 'Achievement manifest — boly/achievements.json', run: scenarioManifest },
   { id: 8, title: 'Saved games — separate local data for two learners', run: scenarioSaves },
+  { id: 9, title: 'First heartbeat retried (one 5xx when the game opens)', run: scenarioFirstRetry },
 ]
 
 module.exports = { SCENARIOS }
