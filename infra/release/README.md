@@ -49,8 +49,8 @@ Al actualizar, `deploy` conserva los parámetros que ya tenía el stack aunque
 cambie su valor por defecto en `stack.json`. Para cambiar uno, pasarlo con
 `--parameter-overrides`.
 
-El usuario de IAM `boly-releases` quedó sin llaves y ya no se usa. Se puede
-borrar junto con su política `boly-s3-release-upload`.
+El usuario de IAM `boly-releases` y su política `boly-s3-release-upload` se
+borraron el 2 de diciembre de 2026.
 
 ## Secretos que siguen en el repo
 
