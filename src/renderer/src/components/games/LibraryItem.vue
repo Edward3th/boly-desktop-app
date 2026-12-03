@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { useAuth, useAchievements } from '@/stores'
-import type { Game, GameAchievement, LocalizedString } from '@/types'
+import { useAuth, useLibraryStats } from '@/stores'
+import type { Game, LocalizedString } from '@/types'
 import PlayIcon from '@/components/icons/PlayIcon.vue'
 import DownloadIcon from '@/components/icons/DownloadIcon.vue'
 
@@ -15,50 +15,31 @@ const props = defineProps<{
 const i18n = useI18n()
 const router = useRouter()
 const auth = useAuth()
-const achievementsStore = useAchievements()
+const libraryStats = useLibraryStats()
 const isLoading = ref(false)
-const gameAchievements = ref<GameAchievement[]>([])
 
 const localized = (value: LocalizedString | null | undefined) =>
   value?.[i18n.locale.value] || value?.es || value?.en || ''
-const achievementsLoading = ref(true)
+
+// The view showing these cards loads every card's achievements in one
+// request; a card never asks on its own.
+const summary = computed(() =>
+  props.item.game_id ? libraryStats.byGame[props.item.game_id]?.achievements : undefined
+)
+const achievementsLoading = computed(() =>
+  Boolean(props.item.game_id && libraryStats.pending[props.item.game_id])
+)
 
 console.log('LibraryItem received game:', props.item)
 
-const displayedAchievements = computed(() => {
-  return gameAchievements.value.slice(0, 4)
-})
+// The first four, unlocked ones first: they're the player's trophies on this row.
+const displayedAchievements = computed(() => summary.value?.preview ?? [])
 
-const hasAchievements = computed(() => {
-  return gameAchievements.value.length > 0
-})
+const hasAchievements = computed(() => (summary.value?.total ?? 0) > 0)
 
 const gameCompletionPercentage = computed(() => {
-  if (!gameAchievements.value.length) return 0
-
-  const totalAchievements = gameAchievements.value.length
-  const completedAchievements = gameAchievements.value.filter((a) => a.unlocked).length
-
-  return Math.floor((completedAchievements / totalAchievements) * 100)
-})
-
-async function fetchGameAchievements() {
-  if (!props.item.game_id || !auth.token) return
-
-  achievementsLoading.value = true
-  try {
-    const result = await achievementsStore.fetchGameAchievements(props.item.game_id)
-    // Unlocked ones first: they're the player's trophies on this row.
-    gameAchievements.value = [...result.achievements].sort((a, b) => Number(b.unlocked) - Number(a.unlocked))
-  } catch (error) {
-    console.error('Error fetching achievements:', error)
-  } finally {
-    achievementsLoading.value = false
-  }
-}
-
-onMounted(() => {
-  fetchGameAchievements()
+  if (!summary.value?.total) return 0
+  return Math.floor((summary.value.unlocked / summary.value.total) * 100)
 })
 
 async function Play() {

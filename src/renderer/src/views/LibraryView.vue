@@ -2,12 +2,13 @@
 import LibraryItem from '@/components/games/LibraryItem.vue'
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { useAuth, useUser } from '../stores'
+import { useAuth, useUser, useLibraryStats } from '../stores'
 import axios from 'axios'
 import type { Game } from '@/types'
 
 const auth = useAuth()
 const user = useUser()
+const libraryStats = useLibraryStats()
 const router = useRouter()
 const isLoading = ref(true)
 const ownedGames = ref<Game[]>([])
@@ -32,6 +33,8 @@ async function fetchOwnedGames() {
         }
         return game
       })
+      // Every card's achievements in one request.
+      libraryStats.load(ownedGames.value.map((game) => game.game_id), { refresh: true })
     }
   } catch (error) {
     console.error('Error fetching owned games:', error)

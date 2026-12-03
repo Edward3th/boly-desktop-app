@@ -2,9 +2,9 @@
 /* eslint-disable vue/no-mutating-props */
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useAuth, useAchievements, useGames } from '@/stores'
+import { useAuth, useLibraryStats } from '@/stores'
 import useGameRoutes, { buildNeedsUpdate } from '@/desktop-stores/gameRoutes'
-import type { Game, GameAchievement, LocalizedString } from '@/types'
+import type { Game, LocalizedString } from '@/types'
 import PlayIcon from '@/components/icons/PlayIcon.vue'
 import LoadingSpinnerIcon from '@/components/icons/LoadingSpinnerIcon.vue'
 import DownloadIcon from '@/components/icons/DownloadIcon.vue'
@@ -25,18 +25,21 @@ const props = defineProps<{
 
 const i18n = useI18n()
 const auth = useAuth()
-const achievementsStore = useAchievements()
-const gamesStore = useGames()
+const libraryStats = useLibraryStats()
 const gameRoutesStore = useGameRoutes()
 const isLoading = ref(false)
 const isDownloading = ref(false)
 const isInstalling = ref(false)
 const isRunning = ref(false)
-const gameAchievements = ref<GameAchievement[]>([])
-const achievementsLoading = ref(true)
-const playTime = ref<number | null>(null)
-const playTimeLoading = ref(true)
 const showOptionsMenu = ref(false)
+
+// Play time and achievements come from the library view, which loads them for
+// every card in one request; a card never asks on its own.
+const stats = computed(() => (props.item.game_id ? libraryStats.byGame[props.item.game_id] : undefined))
+const statsLoading = computed(() => Boolean(props.item.game_id && libraryStats.pending[props.item.game_id]))
+const playTime = computed(() => stats.value?.play_time ?? null)
+const achievementTotal = computed(() => stats.value?.achievements.total ?? 0)
+const achievementUnlocked = computed(() => stats.value?.achievements.unlocked ?? 0)
 
 const localized = (value: LocalizedString | null | undefined) =>
   value?.[i18n.locale.value] || value?.es || value?.en || ''
@@ -158,44 +161,10 @@ function onActionClick() {
   }
 }
 
-const displayedAchievements = computed(() => {
-  return gameAchievements.value.slice(0, 4)
-})
+// The first four, unlocked ones first: they're the player's trophies on this row.
+const displayedAchievements = computed(() => stats.value?.achievements.preview ?? [])
 
-const hasAchievements = computed(() => {
-  return gameAchievements.value.length > 0
-})
-
-async function fetchGameAchievements() {
-  if (!props.item.game_id || !auth.token) return
-
-  achievementsLoading.value = true
-  try {
-    const result = await achievementsStore.fetchGameAchievements(props.item.game_id)
-    // Unlocked ones first: they're the player's trophies on this row.
-    gameAchievements.value = [...result.achievements].sort((a, b) => Number(b.unlocked) - Number(a.unlocked))
-  } catch (error) {
-    console.error('Error fetching achievements:', error)
-  } finally {
-    achievementsLoading.value = false
-  }
-}
-
-async function fetchPlayTime() {
-  if (!props.item.game_id || !auth.token) return
-
-  playTimeLoading.value = true
-  try {
-    const time = await gamesStore.getPlayTime(props.item.game_id, { token: auth.token })
-    playTime.value = time
-    console.log('Fetched play time:', playTime.value)
-  } catch (error) {
-    console.error('Error fetching play time:', error)
-    playTime.value = null
-  } finally {
-    playTimeLoading.value = false
-  }
-}
+const hasAchievements = computed(() => achievementTotal.value > 0)
 
 function toggleOptionsMenu(event: Event) {
   event.stopPropagation()
@@ -261,8 +230,6 @@ async function uninstallGame(event: Event) {
 
 onMounted(() => {
   if (props.loading) return
-  fetchGameAchievements()
-  fetchPlayTime()
 
   // Check if this game is currently running
   if (props.item.game_id) {
@@ -501,15 +468,15 @@ async function Download() {
       <div class="row-stats">
         <span class="stat">
           <ClockhistoryIcon class="stat-icon" aria-hidden="true" />
-          <span v-if="playTimeLoading" class="stat-muted">…</span>
+          <span v-if="statsLoading" class="stat-muted">…</span>
           <span v-else-if="playTime !== null">{{ Math.floor(playTime / 60) }}h {{ playTime % 60 }}m</span>
           <span v-else class="stat-muted">{{ $t('no_play_time_recorded') }}</span>
         </span>
 
         <span class="stat" :aria-label="$t('achievements')">
-          <span v-if="achievementsLoading" class="stat-muted">…</span>
+          <span v-if="statsLoading" class="stat-muted">…</span>
           <template v-else-if="hasAchievements">
-            <span class="stat-muted">{{ gameAchievements.filter((a) => a.unlocked).length }}/{{ gameAchievements.length }}</span>
+            <span class="stat-muted">{{ achievementUnlocked }}/{{ achievementTotal }}</span>
             <span v-for="achievement in displayedAchievements" :key="achievement.achievement_id" class="achievement">
               <img
                 v-if="achievement.icon_url"
@@ -523,8 +490,8 @@ async function Download() {
                 <span>{{ localized(achievement.description) || (achievement.name ? '' : $t('ach_hidden_description')) }}</span>
               </span>
             </span>
-            <span v-if="gameAchievements.length > displayedAchievements.length" class="stat-muted">
-              +{{ gameAchievements.length - displayedAchievements.length }}
+            <span v-if="achievementTotal > displayedAchievements.length" class="stat-muted">
+              +{{ achievementTotal - displayedAchievements.length }}
             </span>
           </template>
           <span v-else class="stat-muted">{{ $t('no_achievements') }}</span>

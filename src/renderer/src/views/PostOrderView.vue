@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
-import { useAuth, useUser, useGames, useCart, usePayment, useOrder, useEmails } from '@/stores'
+import { useAuth, useUser, useGames, useCart, usePayment, useOrder, useEmails, useLibraryStats } from '@/stores'
 import SkeletonPage from '@/components/skeletons/SkeletonPage.vue'
 import LibraryItem from '@/components/games/LibraryItem.vue'
 import type { Game } from '@/types'
@@ -15,6 +15,7 @@ const cart = useCart()
 const payment = usePayment()
 const order = useOrder()
 const email = useEmails()
+const libraryStats = useLibraryStats()
 
 const isLoading = ref(true)
 const purchasedGames = ref<Game[]>([])
@@ -101,6 +102,8 @@ onMounted(async () => {
           })
           const gamesData = await Promise.all(gameIds.map((id) => games.getById(id)))
           purchasedGames.value = gamesData.filter((game): game is Game => game !== null)
+          // Every card's achievements in one request.
+          libraryStats.load(purchasedGames.value.map((game) => game.game_id), { refresh: true })
           cart.clearCart()
           email.sendOrderConfirmationEmail(user.userId as number, orderId)
           // Save the processed token to localStorage to prevent reprocessing

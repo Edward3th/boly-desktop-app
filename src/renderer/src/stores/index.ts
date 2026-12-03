@@ -8,6 +8,7 @@ import useWishlist from './wishlist'
 import useDeveloper from './developer'
 import useModal from './modal'
 import useAchievements from './achievements'
+import useLibraryStats from './libraryStats'
 import useOrder from './order'
 import useDownloadStore from '../desktop-stores/download'
 import useGameRoutes from '../desktop-stores/gameRoutes'
@@ -27,6 +28,7 @@ export {
   usePayment,
   useModal,
   useAchievements,
+  useLibraryStats,
   useOrder,
   useDownloadStore,
   useGameRoutes,

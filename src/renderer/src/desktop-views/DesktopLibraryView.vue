@@ -4,7 +4,7 @@ import DesktopLibraryItem from '@/desktop-components/DesktopLibraryItem.vue'
 import GameFilters from '@/components/games/GameFilters.vue'
 import { computed, onMounted, ref, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { useAuth, useUser, useSubscription, useGames } from '../stores'
+import { useAuth, useUser, useSubscription, useGames, useLibraryStats } from '../stores'
 import useGameRoutes from '../desktop-stores/gameRoutes'
 import axios from 'axios'
 import type { Game, Subscription } from '@/types'
@@ -15,7 +15,7 @@ const auth = useAuth()
 const user = useUser()
 const subscriptionStore = useSubscription()
 const games = useGames()
-//const achievementsStore = useAchievements()
+const libraryStats = useLibraryStats()
 const gameRoutesStore = useGameRoutes()
 const router = useRouter()
 const isLoading = ref(true)
@@ -51,6 +51,19 @@ watch(
   },
   { immediate: true }
 )
+
+// Every card's play time and achievements in one request, instead of two
+// requests per card. The first list this view shows refreshes them (a game
+// may have been played since); a later list (another filter) only adds the
+// games not loaded yet. Searching filters cards out of this same list, so it
+// never asks again.
+let statsRefreshed = false
+watch(ownedGames, (list) => {
+  const ids = list.map((game) => game.game_id).filter(Boolean)
+  if (ids.length === 0) return
+  libraryStats.load(ids, { refresh: !statsRefreshed })
+  statsRefreshed = true
+})
 
 const { query, gradeCode, groupSlug, gameType, hasActiveFilters, clearFilters, filteredGames } = useGameFilters(
   ownedGames,

@@ -180,6 +180,23 @@ export interface GameAchievementsResponse {
   achievements: GameAchievement[]
 }
 
+/** One library card: GET /v1/games/library/stats answers these for every card at once. */
+export interface LibraryGameStats {
+  game_id: number
+  /** Minutes, as GET /v1/games/:id/playtime. */
+  play_time: number
+  achievements: {
+    total: number
+    unlocked: number
+    /** The first few to show, unlocked ones first. */
+    preview: GameAchievement[]
+  }
+}
+
+export interface LibraryStatsResponse {
+  games: LibraryGameStats[]
+}
+
 export interface PublicProfileGame {
   game_id: number
   name: LocalizedString
