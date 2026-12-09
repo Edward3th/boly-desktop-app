@@ -63,27 +63,15 @@ const EditProfile = (): void => {
 
 const sendVerification = async () => {
   try {
-    const response = await auth.sendVerificationEmail(user.email)
-    console.log('Verification email sent:', response)
-    if (response.status === 200) {
-      // respons contains a message so for now we assume success at all times
-      modalTitle.value = i18n.t('success')
-      modalMessage.value = i18n.t('modal_email_verification_sent')
-      showModal.value = true
-    } else {
-      modalTitle.value = i18n.t('success')
-      modalMessage.value = i18n.t('modal_email_verification_sent', {
-        message: 'Failed to send verification email.'
-      })
-      showModal.value = true
-    }
-  } catch (error: any) {
+    await auth.sendVerificationEmail(user.email)
     modalTitle.value = i18n.t('success')
-    modalMessage.value = i18n.t('modal_email_verification_sent', {
-      message: error.message || 'Failed to send verification email.'
-    })
-    showModal.value = true
+    modalMessage.value = i18n.t('modal_email_verification_sent')
+  } catch (error: any) {
+    // The API says why, e.g. how long to wait after asking for several emails.
+    modalTitle.value = i18n.t('error')
+    modalMessage.value = error.message || 'Failed to send verification email.'
   }
+  showModal.value = true
 }
 </script>
 
