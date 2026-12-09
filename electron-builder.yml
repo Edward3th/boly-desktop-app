@@ -23,6 +23,7 @@ files:
   - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
   - '!Game_integration_readme{,/**/*}'
   - '!tests{,/**/*}'
+  - '!{.claude,infra}{,/**/*}'
   - '!SIGNING-MIGRATION.md'
   - '!{.eslintcache,eslint.config.mjs}'
   - '!*.tsbuildinfo'
