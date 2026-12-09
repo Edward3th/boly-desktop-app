@@ -1,44 +1,46 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AlertModal from '@/components/AlertModal.vue'
+import useDownloadStore from '@/desktop-stores/download'
 
-// Tells the player why a game didn't open. The main process sends one
-// 'game-launch-problem' per failure (main/services/LaunchProblemReporter.ts)
-// and has already reported it to Boly, so the support team can see it too.
+// Tells the player why a game didn't open or couldn't be installed. The main
+// process sends one 'game-launch-problem' or 'install-failed' per failure
+// (main/services/LaunchProblemReporter.ts and InstallerService.ts) and has
+// already reported it to Boly, so the support team can see it too.
 
-interface LaunchProblem {
-  gameId: number
+interface Problem {
+  /** Whose texts to use: <kind>_title, and <kind>_<code> for the reason. */
+  kind: 'launch_problem' | 'install_problem'
   code: string
-  stage: string
-  message: string
-  httpStatus: number | null
-  exitCode: number | null
+  gameName?: string
+  /** What support asks for: kept short enough to read out over the phone. */
+  technical: string
 }
 
 const { t, te } = useI18n()
-const problem = ref<LaunchProblem | null>(null)
+const downloadStore = useDownloadStore()
+const problem = ref<Problem | null>(null)
 const copied = ref(false)
+
+const title = computed(() =>
+  problem.value ? t(`${problem.value.kind}_title`, { game: problem.value.gameName ?? '' }) : ''
+)
 
 const reason = computed(() => {
   if (!problem.value) return ''
-  const key = `launch_problem_${problem.value.code}`
-  return te(key) ? t(key) : t('launch_problem_unknown')
+  const { kind, code } = problem.value
+  return t(te(`${kind}_${code}`) ? `${kind}_${code}` : `${kind}_unknown`)
 })
 
-// What support asks for: kept short enough to read out over the phone.
-const technical = computed(() => {
-  const p = problem.value
-  if (!p) return ''
-  const parts = [`${p.stage}/${p.code}`, `game ${p.gameId}`]
-  if (p.httpStatus !== null) parts.push(`HTTP ${p.httpStatus}`)
-  if (p.exitCode !== null) parts.push(`exit ${p.exitCode}`)
-  return `${parts.join(' · ')} — ${p.message}`
-})
+function show(shown: Problem): void {
+  copied.value = false
+  problem.value = shown
+}
 
 async function copyDetails(): Promise<void> {
   try {
-    await navigator.clipboard.writeText(technical.value)
+    await navigator.clipboard.writeText(problem.value?.technical ?? '')
     copied.value = true
     setTimeout(() => (copied.value = false), 2000)
   } catch {
@@ -48,10 +50,29 @@ async function copyDetails(): Promise<void> {
 
 onMounted(() => {
   window.electronAPI.onGameLaunchProblem((data) => {
-    copied.value = false
-    problem.value = data
+    const parts = [`${data.stage}/${data.code}`, `game ${data.gameId}`]
+    if (data.httpStatus !== null) parts.push(`HTTP ${data.httpStatus}`)
+    if (data.exitCode !== null) parts.push(`exit ${data.exitCode}`)
+    show({
+      kind: 'launch_problem',
+      code: data.code,
+      technical: `${parts.join(' · ')} — ${data.message}`
+    })
   })
 })
+
+watch(
+  () => downloadStore.failure,
+  (failure) => {
+    if (!failure) return
+    show({
+      kind: 'install_problem',
+      code: failure.reason,
+      gameName: failure.gameName,
+      technical: `${failure.stage}/${failure.reason} · game ${failure.gameId} — ${failure.error}`
+    })
+  }
+)
 
 onUnmounted(() => {
   window.electronAPI.removeAllListeners('game-launch-problem')
@@ -59,16 +80,16 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <AlertModal :show="problem !== null" @close="problem = null">
+  <AlertModal class="launch-problem" :show="problem !== null" @close="problem = null">
     <template #header>
-      <h3 class="launch-problem-title">{{ t('launch_problem_title') }}</h3>
+      <h3 class="launch-problem-title">{{ title }}</h3>
     </template>
     <template #body>
       <p class="launch-problem-reason">{{ reason }}</p>
       <p class="launch-problem-reported">{{ t('launch_problem_reported') }}</p>
       <div class="launch-problem-technical">
         <span class="launch-problem-label">{{ t('launch_problem_details') }}</span>
-        <code>{{ technical }}</code>
+        <code>{{ problem?.technical }}</code>
       </div>
     </template>
     <template #footer>
@@ -80,6 +101,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.launch-problem :deep(.alert-modal-container) {
+  width: min(440px, 90%);
+}
+
 .launch-problem-title {
   margin: 0;
 }

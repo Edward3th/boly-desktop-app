@@ -173,7 +173,7 @@ export class EventReporter {
       app_version: app.getVersion(),
       os: `${os.platform()} ${os.release()}`,
       occurred_at: new Date().toISOString(),
-      token: token !== undefined ? token : await this.currentToken()
+      token: token !== undefined ? token : await WindowManager.getInstance().currentToken()
     })
     if (this.queue.length > MAX_QUEUE) this.queue.splice(0, this.queue.length - MAX_QUEUE)
     this.saveSoon()
@@ -279,18 +279,6 @@ export class EventReporter {
         return Promise.reject(error)
       }
     )
-  }
-
-  private async currentToken(): Promise<string | null> {
-    try {
-      const token = await Promise.race([
-        WindowManager.getInstance().executeJavaScript('localStorage.getItem("token")'),
-        new Promise((resolve) => setTimeout(() => resolve(null), 1000))
-      ])
-      return typeof token === 'string' && token ? token : null
-    } catch {
-      return null
-    }
   }
 
   private saveSoon(): void {

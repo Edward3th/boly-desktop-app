@@ -10,7 +10,12 @@ import vue from '@vitejs/plugin-vue'
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin()]
+    // Games are files like any others, but Electron's own fs opens the .asar
+    // archives some carry (the ones made with Electron) as if they were
+    // folders, and those games could not be installed. original-fs doesn't.
+    build: { rollupOptions: { output: { paths: { fs: 'original-fs' } } } },
+    // extract-zip goes in the bundle so that it uses original-fs too.
+    plugins: [externalizeDepsPlugin({ exclude: ['extract-zip'] })]
   },
   preload: {
     plugins: [externalizeDepsPlugin()]

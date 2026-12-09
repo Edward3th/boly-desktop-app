@@ -4,6 +4,7 @@ import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuth, useLibraryStats } from '@/stores'
 import useGameRoutes, { buildNeedsUpdate } from '@/desktop-stores/gameRoutes'
+import useDownloadStore from '@/desktop-stores/download'
 import type { Game, LocalizedString } from '@/types'
 import PlayIcon from '@/components/icons/PlayIcon.vue'
 import LoadingSpinnerIcon from '@/components/icons/LoadingSpinnerIcon.vue'
@@ -27,11 +28,16 @@ const i18n = useI18n()
 const auth = useAuth()
 const libraryStats = useLibraryStats()
 const gameRoutesStore = useGameRoutes()
+const downloadStore = useDownloadStore()
 const isLoading = ref(false)
-const isDownloading = ref(false)
-const isInstalling = ref(false)
 const isRunning = ref(false)
 const showOptionsMenu = ref(false)
+
+const installPhase = computed(() => downloadStore.phases[props.item.game_id])
+// Something is already happening with this game: nothing to click until it ends.
+const isBusy = computed(
+  () => isLoading.value || isRunning.value || installPhase.value !== undefined
+)
 
 // Play time and achievements come from the library view, which loads them for
 // every card in one request; a card never asks on its own.
@@ -118,8 +124,7 @@ const phoneOnly = computed(
 const actionState = computed<ActionState>(() => {
   if (phoneOnly.value) return 'phone'
   if (isRunning.value) return 'running'
-  if (isDownloading.value) return 'downloading'
-  if (isInstalling.value) return 'installing'
+  if (installPhase.value) return installPhase.value
   if (needsUpdate.value) return 'update'
   if (props.item.isInstalled || isWebGame.value) return 'play'
   return 'download'
@@ -151,7 +156,10 @@ const actionLabel = computed(
     })[actionState.value]
 )
 
+// The whole row does what its button says: a game that isn't installed is
+// downloaded, never launched.
 function onActionClick() {
+  if (isBusy.value) return
   // Updating reinstalls: Download() re-fetches the game's current build and
   // the installer replaces the folder wholesale.
   if (actionState.value === 'play') {
@@ -250,70 +258,6 @@ onMounted(() => {
     document.removeEventListener('click', handleClickOutside)
   })
 
-  //todo: use the download store
-  window.electronAPI.onDownloadComplete((data) => {
-    if (data.gameId === props.item.game_id) {
-      isLoading.value = false
-      isDownloading.value = false
-      props.item.isInstalled = false
-      props.item.game_Path = data.installPath
-      isInstalling.value = true
-    }
-  })
-
-  window.electronAPI.onDownloadError((data) => {
-    if (data.gameId === props.item.game_id) {
-      // The only place this error is ever surfaced — main process console
-      // output isn't visible in a packaged app, so without this the failure
-      // is completely silent to both the player and whoever is debugging it.
-      console.error(`Download failed for game ${data.gameId}:`, data.error)
-      isLoading.value = false
-      isDownloading.value = false
-      isInstalling.value = false
-    }
-  })
-
-  window.electronAPI.onInstallStarted((data) => {
-    if (data.gameId === props.item.game_id) {
-      isLoading.value = true
-      isInstalling.value = true
-    }
-  })
-
-  window.electronAPI.onInstallComplete((data) => {
-    if (data.gameId === props.item.game_id) {
-      isLoading.value = false
-      isInstalling.value = false
-      isDownloading.value = false
-      props.item.isInstalled = true
-      props.item.game_Path = data.installPath
-      props.item.game_Kind = data.kind ?? 'exe'
-      props.item.game_Root = data.installRoot
-      console.log('Setting game path to:', props.item.game_Path)
-
-      // Persist here rather than leaving it to the disk rescan: that only
-      // finds .exe files, so an html build would be forgotten on refresh.
-      // Remember which build this is, so a later approved build shows as an
-      // update rather than looking identical to what's already installed.
-      props.item.installedBuildKey = props.item.file_name?.desktop
-      gameRoutesStore.recordInstalledGame({
-        gameId: data.gameId,
-        route: data.installPath,
-        kind: data.kind ?? 'exe',
-        root: data.installRoot,
-        buildKey: props.item.file_name?.desktop
-      })
-    }
-  })
-
-  window.electronAPI.onInstallError((data) => {
-    if (data.gameId === props.item.game_id) {
-      console.error(`Install failed for game ${data.gameId}:`, data.error)
-      isLoading.value = false
-      isInstalling.value = false
-    }
-  })
-
   window.electronAPI.onGameStarted((data) => {
     if (data.gameId === props.item.game_id) {
       isRunning.value = true
@@ -329,12 +273,6 @@ onMounted(() => {
 })
 
 async function Play() {
-  if (phoneOnly.value) return
-  // The row itself is clickable too: an outdated build is never launched.
-  if (needsUpdate.value) {
-    Download()
-    return
-  }
   if (legacyEmbeddedRoute.value) {
     // Embedded in the app itself — just navigate to its route
     recordPlayed(props.item.game_id)
@@ -398,33 +336,29 @@ async function Play() {
 }
 
 async function Download() {
-  if (isLoading.value || isDownloading.value) return
   isLoading.value = true
-  isDownloading.value = true
-
   try {
-    if (props.item.game_id) {
-      const gameName = props.item.name[i18n.locale.value] || props.item.name.es || 'Game'
-
-      window.electronAPI.downloadGame({
-        game_id: props.item.game_id,
-        token: auth.token,
-        gameName: gameName,
-        // Not yet approved — install the specific build under review
-        // rather than whatever (if anything) is the game's live version.
-        build_id: props.item.pending_review ? props.item.pending_build_id : undefined,
-        buildKey: props.item.file_name?.desktop,
-        // An update may land in another folder (the game was renamed, or
-        // installed under another language's name): the old one goes.
-        previousRoot: props.item.isInstalled
-          ? props.item.game_Root || props.item.game_Path
-          : undefined
-      })
-    }
+    // Progress and result arrive through the download store: the player may
+    // have left the library by then.
+    const result = await window.electronAPI.downloadGame({
+      game_id: props.item.game_id,
+      token: auth.token,
+      gameName: props.item.name[i18n.locale.value] || props.item.name.es || 'Game',
+      // Not yet approved — install the specific build under review
+      // rather than whatever (if anything) is the game's live version.
+      build_id: props.item.pending_review ? props.item.pending_build_id : undefined,
+      buildKey: props.item.file_name?.desktop,
+      // An update may land in another folder (the game was renamed, or
+      // installed under another language's name): the old one goes.
+      previousRoot: props.item.isInstalled
+        ? props.item.game_Root || props.item.game_Path
+        : undefined
+    })
+    if (!result.success) console.error('The game was not installed:', result.error)
   } catch (error) {
     console.error('Error initiating download:', error)
+  } finally {
     isLoading.value = false
-    isDownloading.value = false
   }
 }
 
@@ -443,9 +377,9 @@ async function Download() {
   <div
     v-else
     class="lib-row"
-    :class="{ 'phone-only': phoneOnly }"
+    :class="{ 'no-action': phoneOnly || isBusy }"
     :style="{ '--i': props.index ?? 0 }"
-    @click="Play"
+    @click="onActionClick"
   >
     <div class="capsule">
       <img
@@ -502,7 +436,7 @@ async function Download() {
     <div class="row-actions">
       <button
         :class="['action-button', actionClass]"
-        :disabled="phoneOnly || isLoading || isDownloading || isInstalling || isRunning"
+        :disabled="phoneOnly || isBusy"
         :title="phoneOnly ? $t('phone_only_hint') : undefined"
         @click.stop="onActionClick"
       >
@@ -520,6 +454,7 @@ async function Download() {
         <button
           class="options-button"
           :class="{ active: showOptionsMenu }"
+          :disabled="isBusy"
           :aria-label="$t('uninstall')"
           @click.stop="toggleOptionsMenu"
         >
@@ -779,7 +714,7 @@ async function Download() {
   background: var(--boly-button-purple-hover);
 }
 
-.lib-row.phone-only {
+.lib-row.no-action {
   cursor: default;
 }
 
@@ -890,9 +825,14 @@ async function Download() {
   transition: background-color 0.15s ease;
 }
 
-.options-button:hover,
+.options-button:hover:not(:disabled),
 .options-button.active {
   background: rgba(251, 251, 251, 0.14);
+}
+
+.options-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .options-icon {

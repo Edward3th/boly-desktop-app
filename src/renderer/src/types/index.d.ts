@@ -62,8 +62,6 @@ export interface Game {
   isDownloading?: boolean
   downloadError?: string
   isInstalled?: boolean
-  isInstalling?: boolean
-  installError?: string
   /** Not a real purchase — surfaced to admins/the studio's own developer so
    *  a build can be installed and played for review before it's approved. */
   pending_review?: boolean

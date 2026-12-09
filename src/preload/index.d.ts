@@ -40,7 +40,14 @@ interface ElectronAPIExtended {
   getLogTail: () => Promise<string>
   searchExeFiles: (baseDir?: string) => Promise<{ files?: string[]; error?: string }>
   listLibraryFolders: () => Promise<{
-    folders?: { name: string; root: string; entry: string; kind: 'exe' | 'html'; buildKey?: string }[]
+    folders?: {
+      name: string
+      root: string
+      entry: string
+      kind: 'exe' | 'html'
+      gameId?: number
+      buildKey?: string
+    }[]
     error?: string
   }>
   windowMinimize: () => Promise<void>
@@ -64,11 +71,9 @@ interface ElectronAPIExtended {
   getVersion: () => Promise<string>
   onDownloadStarted: (callback: (data: any) => void) => void
   onDownloadProgress: (callback: (data: any) => void) => void
-  onDownloadComplete: (callback: (data: any) => void) => void
-  onDownloadError: (callback: (data: any) => void) => void
   onInstallStarted: (callback: (data: any) => void) => void
-  onInstallError: (callback: (data: any) => void) => void
   onInstallComplete: (callback: (data: any) => void) => void
+  onInstallFailed: (callback: (data: any) => void) => void
   onGameStarted: (callback: (data: any) => void) => void
   onGameStopped: (callback: (data: any) => void) => void
   onGameLaunchProblem: (callback: (data: any) => void) => void

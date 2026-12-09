@@ -100,4 +100,17 @@ export class WindowManager {
     }
     return null
   }
+
+  /** The signed-in player's token; null if there is none or the window doesn't answer. */
+  public async currentToken(): Promise<string | null> {
+    try {
+      const token = await Promise.race([
+        this.executeJavaScript('localStorage.getItem("token")'),
+        new Promise((resolve) => setTimeout(() => resolve(null), 1000))
+      ])
+      return typeof token === 'string' && token ? token : null
+    } catch {
+      return null
+    }
+  }
 }

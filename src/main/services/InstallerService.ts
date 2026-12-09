@@ -3,47 +3,77 @@ import fs from 'fs'
 import path from 'path'
 import axios from 'axios'
 import { exec } from 'child_process'
+import { promisify } from 'util'
 import extract from 'extract-zip'
 import { WindowManager } from './WindowManager'
 import { EventReporter } from './EventReporter'
-
-// Tells the window, and sends failures to event_log: today a failed download
-// or install is only shown to the student.
-function notifyWindow(channel: string, payload: { gameId?: unknown; error?: unknown; [key: string]: unknown }): void {
-  WindowManager.getInstance().send(channel, payload)
-  if (channel !== 'download-error' && channel !== 'install-error') return
-  void EventReporter.getInstance().report({
-    category: 'install',
-    code: channel === 'download-error' ? 'download_failed' : 'install_failed',
-    gameId: Number(payload.gameId) || null,
-    message: String(payload.error ?? 'unknown error').slice(0, 500)
-  })
-}
+import { codeForValidationFailure, type LaunchProblemCode } from './LaunchProblemReporter'
 import { removeAchievementManifest } from './buildManifest'
+import { downloadFile } from './fileDownload'
+import {
+  INCOMING,
+  belongsToAnother,
+  installFolder,
+  isTransitional,
+  readMarker,
+  recoverLibrary,
+  removeFolder,
+  renameWhenFree,
+  swapBuild,
+  writeMarker,
+  type BuildMarker
+} from './buildFolder'
 
-// Written into every install's root: which build is on disk. The renderer's
-// install list lives in localStorage and loses it on a rescan; the folder
-// keeps it, so an outdated build is always recognised as one.
-const BUILD_MARKER = '.boly-build.json'
-
-// What the renderer knows about an install that the download itself doesn't:
-// the build it is fetching, and the folder of the build it replaces.
-export interface InstallOptions {
+export interface InstallRequest {
+  game_id: number
+  token: string
+  gameName: string
+  /** A specific build, possibly still under review, instead of the live one. */
+  build_id?: number
+  /** The build being fetched, recorded in its folder. */
   buildKey?: string
+  /** Folder of the build it replaces, deleted if the new one lands elsewhere. */
   previousRoot?: string
 }
 
-export interface LibraryFolder {
-  name: string
+interface InstalledBuild {
   root: string
   entry: string
   kind: 'exe' | 'html'
-  /** From the build marker; absent for installs made before it existed. */
-  buildKey?: string
+}
+
+export interface LibraryFolder extends InstalledBuild, BuildMarker {
+  name: string
+}
+
+// What the player is told; the window turns it into a translated message.
+type InstallProblemCode = LaunchProblemCode | 'disk_full' | 'bad_build'
+
+class BadBuildError extends Error {}
+
+// The API's answer to a download: a link to the file, or why not.
+const LINK_PATH = '/v1/games/url'
+
+function problemCode(stage: 'download' | 'install', error: unknown): InstallProblemCode {
+  if (error instanceof BadBuildError) return 'bad_build'
+  if (axios.isAxiosError(error) && error.response) {
+    return error.config?.url?.endsWith(LINK_PATH)
+      ? codeForValidationFailure(error.response.status)
+      : 'server'
+  }
+  const { code = '' } = error as NodeJS.ErrnoException
+  if (code === 'ENOSPC') return 'disk_full'
+  if (['EPERM', 'EACCES', 'EBUSY'].includes(code)) return 'blocked'
+  return stage === 'download' ? 'offline' : 'unknown'
 }
 
 export class InstallerService {
   private static instance: InstallerService
+  /** Games being downloaded or installed. */
+  private busy = new Set<number>()
+  /** The library is only read between these: a folder is missing halfway through a swap. */
+  private swaps: Promise<unknown> = Promise.resolve()
+  private leftoversRemoved: Promise<unknown> = Promise.resolve()
 
   private constructor() {
     // Singleton pattern
@@ -101,262 +131,207 @@ export class InstallerService {
     )
   }
 
-  public readBuildMarker(root: string): string | undefined {
+  private downloadsPath(): string {
+    return path.join(app.getPath('temp'), 'boly-downloads')
+  }
+
+  // Once at start, before anything reads the library: undo an update that was
+  // cut halfway, and delete the leftovers (they can be GBs) in the background.
+  public prepareLibrary(): void {
+    const { restored, leftovers } = recoverLibrary(this.getLibraryPath())
+    for (const root of restored) {
+      console.warn('An update was cut halfway; the previous build is back:', root)
+      void EventReporter.getInstance().report({
+        category: 'install',
+        code: 'previous_build_restored',
+        severity: 'warning',
+        gameId: readMarker(root).gameId,
+        message: `An update was cut halfway and the previous build is back: ${path.basename(root)}`
+      })
+    }
+
+    const temp = app.getPath('temp')
+    leftovers.push(
+      this.downloadsPath(),
+      // Where downloads went until 1.15.2, which left the failed ones behind.
+      ...fs
+        .readdirSync(temp)
+        .filter((name) => /^descarga_\d+\.(zip|exe)$/.test(name))
+        .map((name) => path.join(temp, name))
+    )
+    this.leftoversRemoved = Promise.all(
+      leftovers.map((leftover) =>
+        removeFolder(leftover).catch((err) => console.error('Could not delete a leftover:', err))
+      )
+    )
+  }
+
+  public isBusy(gameId: number): boolean {
+    return this.busy.has(gameId)
+  }
+
+  // Downloads a game and installs it, or replaces its installed build. Until
+  // the new build is complete the installed one isn't touched, so whatever
+  // goes wrong the player keeps it and can try again.
+  public async downloadGame(request: InstallRequest): Promise<{ success: boolean; error?: string }> {
+    const { game_id: gameId, gameName, buildKey } = request
+    if (this.busy.has(gameId)) return { success: false, error: 'Already being installed' }
+    this.busy.add(gameId)
+
+    const window = WindowManager.getInstance()
+    let stage: 'download' | 'install' = 'download'
+    let workFolder: string | undefined
     try {
-      const marker = JSON.parse(fs.readFileSync(path.join(root, BUILD_MARKER), 'utf8'))
-      return typeof marker?.buildKey === 'string' ? marker.buildKey : undefined
-    } catch {
-      return undefined
+      window.send('download-started', { gameId, gameName })
+      await this.leftoversRemoved
+      fs.mkdirSync(this.downloadsPath(), { recursive: true })
+      workFolder = fs.mkdtempSync(path.join(this.downloadsPath(), `${gameId}-`))
+      const file = await this.fetchBuild(request, workFolder)
+
+      stage = 'install'
+      window.send('install-started', { gameId })
+      const { root, entry, kind } = await this.installBuild(file, request)
+      console.log(`Installed ${kind} build, entry point:`, entry)
+      window.send('install-complete', {
+        gameId,
+        installPath: entry,
+        installRoot: root,
+        kind,
+        buildKey
+      })
+      return { success: true }
+    } catch (error) {
+      const message = this.reportFailure(request, stage, error)
+      return { success: false, error: message }
+    } finally {
+      this.busy.delete(gameId)
+      if (workFolder) {
+        void removeFolder(workFolder).catch((err) => console.error('Could not delete a download:', err))
+      }
     }
   }
 
-  // Runs once a build is in place, before install-complete: record which
-  // build it is, and delete the build it replaced when that one lived in
-  // another folder (the game was renamed, installed in another language, or
-  // is a legacy install under My Games) — otherwise the old copy lingers.
-  private finishInstall(root: string, options: InstallOptions): void {
-    if (options.buildKey) {
-      try {
-        fs.writeFileSync(path.join(root, BUILD_MARKER), JSON.stringify({ buildKey: options.buildKey }))
-      } catch (err) {
-        console.error('Failed to write the build marker:', err)
-      }
-    }
+  // Tells the player and sends it to event_log.
+  private reportFailure(
+    { game_id: gameId, gameName, previousRoot }: InstallRequest,
+    stage: 'download' | 'install',
+    error: unknown
+  ): string {
+    const reason = problemCode(stage, error)
+    const response = axios.isAxiosError(error) ? error.response : undefined
+    const message = String(response?.data?.message ?? (error as Error)?.message ?? error)
+      // Windows errors quote whole paths: the names are enough, and the player
+      // may have to read this out to support.
+      .replace(/'[^']*\\([^'\\]+)'/g, "'$1'")
+    console.error(`Game ${gameId} not installed (${stage}, ${reason}):`, message)
+    WindowManager.getInstance().send('install-failed', {
+      gameId,
+      gameName,
+      stage,
+      reason,
+      error: message
+    })
+    void EventReporter.getInstance().report({
+      category: 'install',
+      code: `${stage}_failed`,
+      gameId,
+      httpStatus: response?.status,
+      message: message.slice(0, 500),
+      details: { reason, updating: previousRoot !== undefined }
+    })
+    return message
+  }
 
-    if (!options.previousRoot) return
+  private async fetchBuild(request: InstallRequest, workFolder: string): Promise<string> {
+    const { game_id, build_id } = request
+    // @ts-ignore
+    const apiBaseUrl = import.meta.env.VITE_APP_API_URL
+    const file = path.join(workFolder, 'build')
+    let isInstaller = false
+    let lastUpdate = 0
+
+    await downloadFile({
+      file,
+      getLink: async () => {
+        // A long download can outlive the token it started with.
+        const token = (await WindowManager.getInstance().currentToken()) ?? request.token
+        const { data } = await axios.post(
+          `${apiBaseUrl}${LINK_PATH}`,
+          { token, game_id, is_web: false, build_id },
+          { headers: { Authorization: `Bearer ${token}` }, timeout: 45 * 1000 }
+        )
+        // Legacy games are Inno Setup installers (exe); dev-uploaded builds
+        // are plain zips.
+        isInstaller = data.file_type !== 'zip'
+        return data.url
+      },
+      onProgress: (downloaded, total) => {
+        if (Date.now() - lastUpdate < 100) return
+        lastUpdate = Date.now()
+        WindowManager.getInstance().send('download-progress', {
+          gameId: game_id,
+          progress: total > 0 ? (downloaded / total) * 100 : 0,
+          downloaded,
+          total
+        })
+      }
+    })
+    if (!isInstaller) return file
+    // Windows only runs it with its extension.
+    await renameWhenFree(file, `${file}.exe`)
+    return `${file}.exe`
+  }
+
+  private async installBuild(file: string, request: InstallRequest): Promise<InstalledBuild> {
+    const { game_id: gameId, gameName, buildKey, previousRoot } = request
+    const root = installFolder(this.getLibraryPath(), gameId, gameName)
+    const build = file.endsWith('.exe')
+      ? await this.runInstaller(file, root, { gameId, buildKey })
+      : await this.installZip(file, root, { gameId, buildKey })
+    if (previousRoot) await this.removePreviousBuild(previousRoot, root, gameId)
+    return build
+  }
+
+  // The build an update replaced, when it lived in another folder (the game
+  // was renamed, installed in another language, or is a legacy install under
+  // My Games) — otherwise the old copy lingers.
+  private async removePreviousBuild(previousRoot: string, root: string, gameId: number): Promise<void> {
     try {
-      let previous = path.resolve(options.previousRoot)
+      let previous = path.resolve(previousRoot)
       if (fs.existsSync(previous) && !fs.statSync(previous).isDirectory()) {
         previous = path.dirname(previous)
       }
-      const current = path.resolve(root)
-      const relative = path.relative(previous, current)
+      const relative = path.relative(previous, path.resolve(root))
       const containsCurrent = relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
       if (containsCurrent || !fs.existsSync(previous) || !this.isInsideLibrary(previous)) return
+      if (belongsToAnother(previous, gameId)) return
       console.log('Removing the previous build:', previous)
-      fs.rmSync(previous, { recursive: true, force: true })
+      await removeFolder(previous)
     } catch (err) {
       console.error('Failed to remove the previous build:', err)
     }
   }
 
-  public async downloadTempFile(
-    token: string,
-    game_id: number,
-    gameName: string,
-    build_id?: number,
-    options: InstallOptions = {}
-  ): Promise<any> {
-    // build_id previews a specific (possibly still-pending) build for review
-    // instead of the game's live one — see Game.controller.ts's getUrl.
-    const req = { token, game_id, is_web: false, ...(build_id != null ? { build_id } : {}) }
-    const file_game_id = game_id
-    try {
-      notifyWindow('download-started', {
-        gameId: file_game_id,
-        gameName: gameName
-      })
-
-      // @ts-ignore
-      const apiBaseUrl = import.meta.env.VITE_APP_API_URL
-      const responseUrl = await axios.post(`${apiBaseUrl}/v1/games/url`, req, {
-        headers: { Authorization: `Bearer ${token}` }
-      })
-
-      if (!responseUrl.data) {
-        notifyWindow('download-error', {
-          gameId: file_game_id,
-          error: 'Failed to get download URL'
-        })
-        return
-      }
-
-      // Legacy games are Inno Setup installers (exe); dev-uploaded builds are
-      // plain zips. The API reports which via file_type; the URL-path check
-      // covers older API deployments that don't send it yet.
-      let fileType: 'zip' | 'exe' = responseUrl.data.file_type === 'zip' ? 'zip' : 'exe'
-      if (!responseUrl.data.file_type) {
-        try {
-          if (new URL(responseUrl.data.url).pathname.toLowerCase().endsWith('.zip')) {
-            fileType = 'zip'
-          }
-        } catch {
-          // keep exe default
-        }
-      }
-
-      const tempPath = path.join(app.getPath('temp'), `descarga_${Date.now()}.${fileType}`)
-      const writer = fs.createWriteStream(tempPath)
-      console.log('temp path: ' + tempPath)
-
-      const response = await axios({
-        method: 'get',
-        url: responseUrl.data.url,
-        responseType: 'stream'
-      })
-      const totalLength = Number(response.headers['content-length']) || 0
-
-      let downloaded = 0
-      let lastProgressUpdate = Date.now()
-      const UPDATE_INTERVAL = 100
-
-      response.data.on('data', (chunk: Buffer) => {
-        downloaded += chunk.length
-        const percent = totalLength > 0 ? Math.min(100, (downloaded / totalLength) * 100) : 0
-        process.stdout.write(`\r📥 Descargando... ${percent.toFixed(2)}%`)
-
-        const now = Date.now()
-        if (now - lastProgressUpdate > UPDATE_INTERVAL) {
-          lastProgressUpdate = now
-          notifyWindow('download-progress', {
-            gameId: file_game_id,
-            progress: percent,
-            downloaded: downloaded,
-            total: totalLength
-          })
-        }
-      })
-
-      // The renderer's library rescan recovers installs by this folder name
-      // (installFolderName in gameRoutes.ts) — keep the two in step.
-      const gameNameNoSymbols = gameName.replace(/[^\w\sáéíóúÁÉÍÓÚñÑ]/g, '')
-      return new Promise((resolve, reject) => {
-        response.data.pipe(writer)
-        writer.on('finish', () => {
-          const gamePath = path.join(this.getLibraryPath(), `${gameNameNoSymbols}`)
-          notifyWindow('download-complete', {
-            gameId: file_game_id,
-            installPath: gamePath
-          })
-
-          if (fileType === 'zip') {
-            this.installGameFromZip(tempPath, gamePath, file_game_id, options)
-          } else {
-            this.installGame(tempPath, gamePath, file_game_id, options)
-          }
-          resolve(tempPath)
-        })
-        writer.on('error', (err) => {
-          notifyWindow('download-error', {
-            gameId: file_game_id,
-            error: err.message
-          })
-          reject(err)
-        })
-      })
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error'
-      notifyWindow('download-error', {
-        gameId: file_game_id,
-        error: errorMessage
-      })
-      console.error('Download error:', errorMessage)
-      throw error
+  // Legacy games: an installer that writes the folder itself.
+  private async runInstaller(
+    installer: string,
+    root: string,
+    marker: BuildMarker
+  ): Promise<InstalledBuild> {
+    await promisify(exec)(`"${installer}" /DIR="${root}" /SILENT`)
+    if (this.searchForExecutablesRecursive(root).length === 0) {
+      console.log('Nothing installed — the download is the game itself, not an installer')
+      fs.mkdirSync(root, { recursive: true })
+      fs.copyFileSync(installer, path.join(root, `${path.basename(root)}.exe`))
     }
+    writeMarker(root, marker)
+    const entry = this.resolveBuildEntry(root)
+    if (!entry) throw new BadBuildError('The installer left no executable')
+    return { root, entry: entry.path, kind: entry.kind }
   }
 
-  public deleteFile(filePath: string): void {
-    fs.unlink(filePath, (err) => {
-      if (err) {
-        console.error('Error al eliminar el archivo:', err)
-      } else {
-        console.log('Archivo eliminado:', filePath)
-      }
-    })
-  }
-
-  public async installGame(
-    installerRoute: string,
-    destinationRoute: string,
-    game_id: number,
-    options: InstallOptions = {}
-  ): Promise<any> {
-    try {
-      notifyWindow('install-started', {
-        gameId: game_id,
-        installPath: destinationRoute
-      })
-      const command = `"${installerRoute}" /DIR="${destinationRoute}" /SILENT`
-      console.log(command)
-      exec(command, (err, stdout) => {
-        if (err) {
-          console.error('Error:', err.message)
-          notifyWindow('install-error', {
-            gameId: game_id,
-            error: err.message,
-            installPath: destinationRoute
-          })
-        } else {
-          console.log('Resultado:', stdout)
-          const exeFiles = this.searchForExecutablesRecursive(destinationRoute)
-          console.log('Found executable files:', exeFiles)
-
-          if (exeFiles.length === 0) {
-            // Downloaded file is a standalone exe, not an Inno Setup installer — copy it directly
-            console.log('No files installed — treating download as standalone exe, copying to destination')
-            if (!fs.existsSync(destinationRoute)) {
-              fs.mkdirSync(destinationRoute, { recursive: true })
-            }
-            const gameFolderName = path.basename(destinationRoute)
-            const destExePath = path.join(destinationRoute, `${gameFolderName}.exe`)
-            try {
-              fs.copyFileSync(installerRoute, destExePath)
-              this.deleteFile(installerRoute)
-              this.finishInstall(destinationRoute, options)
-              notifyWindow('install-complete', {
-                gameId: game_id,
-                installPath: destExePath,
-                installRoot: destinationRoute,
-                kind: 'exe'
-              })
-            } catch (copyErr) {
-              console.error('Failed to copy standalone exe:', copyErr)
-              notifyWindow('install-error', {
-                gameId: game_id,
-                error: String(copyErr),
-                installPath: destinationRoute
-              })
-            }
-            return
-          }
-
-          this.deleteFile(installerRoute)
-
-          const gameExeFiles = exeFiles.filter((filePath) => {
-            const fileName = path.basename(filePath).toLowerCase()
-            return (
-              !fileName.startsWith('unins') &&
-              !fileName.includes('crash') &&
-              !fileName.includes('setup') &&
-              !fileName.includes('install') &&
-              !fileName.includes('update')
-            )
-          })
-
-          console.log('Filtered game executable files:', gameExeFiles)
-          const exePath =
-            gameExeFiles.length > 0
-              ? gameExeFiles[0]
-              : exeFiles[0]
-
-          this.finishInstall(destinationRoute, options)
-          notifyWindow('install-complete', {
-            gameId: game_id,
-            installPath: exePath,
-            installRoot: destinationRoute,
-            kind: 'exe'
-          })
-        }
-      })
-      return true
-    } catch (error) {
-      const err = error as Error
-      return [`Error: ${err.message}`]
-    }
-  }
-
-  // Dev-uploaded builds: a plain zip of the game folder. Extract it into the
-  // games library, then work out how the app is meant to run it.
+  // Dev-uploaded builds: a plain zip of the game folder. Extracted next to the
+  // installed build and swapped in once it's known to be complete.
   //
   // Two shapes are supported, matching what the API accepts on upload:
   //   - an executable  -> spawned as a process (kind 'exe')
@@ -364,84 +339,33 @@ export class InstallerService {
   // An executable wins when a build somehow ships both, so a desktop game that
   // also bundles web content keeps behaving as a desktop game.
   //
-  // install-complete carries installRoot as well as installPath: the path is
-  // what launching needs, the root is the folder uninstalling has to delete,
-  // and for a nested index.html those are not the same directory.
-  public async installGameFromZip(
-    zipPath: string,
-    destinationRoute: string,
-    game_id: number,
-    options: InstallOptions = {}
-  ): Promise<any> {
+  // The entry is what launching needs, the root is the folder uninstalling has
+  // to delete, and for a nested index.html those are not the same directory.
+  private async installZip(zip: string, root: string, marker: BuildMarker): Promise<InstalledBuild> {
+    const staging = root + INCOMING
     try {
-      notifyWindow('install-started', {
-        gameId: game_id,
-        installPath: destinationRoute
+      await removeFolder(staging)
+      fs.mkdirSync(staging)
+      await extract(zip, { dir: staging }).catch((error) => {
+        // Windows errors (a full disk, say) name the system call; a damaged zip doesn't.
+        throw error.syscall ? error : new BadBuildError(error.message)
       })
-
-      // Extract into a staging folder and only then swap it in. Extracting
-      // straight over the previous install merged the two builds: extract-zip
-      // overwrites same-named files but leaves everything the new build
-      // renamed or dropped, so the exe search below could pick up the OLD
-      // executable while the data files around it were the new ones.
-      // Staging also means a failed extraction leaves the working install
-      // untouched instead of destroying it.
-      const stagingRoute = `${destinationRoute}.incoming`
-      if (fs.existsSync(stagingRoute)) {
-        fs.rmSync(stagingRoute, { recursive: true, force: true })
-      }
-      fs.mkdirSync(stagingRoute, { recursive: true })
-
-      await extract(zipPath, { dir: stagingRoute })
-      this.deleteFile(zipPath)
 
       // boly/achievements.json is for Boly, not the player (it names hidden
       // achievements): drop it before the build goes live.
-      const removedManifests = removeAchievementManifest(stagingRoute)
+      const removedManifests = removeAchievementManifest(staging)
       if (removedManifests.length > 0) console.log('Removed achievement manifest from the build:', removedManifests)
 
-      if (fs.existsSync(destinationRoute)) {
-        fs.rmSync(destinationRoute, { recursive: true, force: true })
-      }
-      fs.renameSync(stagingRoute, destinationRoute)
+      const entry = this.resolveBuildEntry(staging)
+      if (!entry) throw new BadBuildError('No executable or index.html found in the extracted build')
+      writeMarker(staging, marker)
 
-      const entry = this.resolveBuildEntry(destinationRoute)
-      if (entry) {
-        console.log(`Installed ${entry.kind} build, entry point:`, entry.path)
-        this.finishInstall(destinationRoute, options)
-        notifyWindow('install-complete', {
-          gameId: game_id,
-          installPath: entry.path,
-          installRoot: destinationRoute,
-          kind: entry.kind
-        })
-        return true
-      }
-
-      notifyWindow('install-error', {
-        gameId: game_id,
-        error: 'No executable or index.html found in the extracted build',
-        installPath: destinationRoute
-      })
-      return false
-    } catch (error) {
-      const err = error as Error
-      console.error('Zip install error:', err.message)
-      // Don't leave a half-extracted staging folder behind (these are GBs).
-      try {
-        const stagingRoute = `${destinationRoute}.incoming`
-        if (fs.existsSync(stagingRoute)) {
-          fs.rmSync(stagingRoute, { recursive: true, force: true })
-        }
-      } catch (cleanupErr) {
-        console.error('Failed to clean up staging folder:', cleanupErr)
-      }
-      notifyWindow('install-error', {
-        gameId: game_id,
-        error: err.message,
-        installPath: destinationRoute
-      })
-      return false
+      const swap = swapBuild(root)
+      this.swaps = Promise.allSettled([this.swaps, swap])
+      await swap
+      return { root, entry: path.join(root, path.relative(staging, entry.path)), kind: entry.kind }
+    } finally {
+      await removeFolder(staging).catch((err) => console.error('Failed to clean up staging folder:', err))
     }
   }
 
@@ -471,14 +395,14 @@ export class InstallerService {
   // Every game folder in the library with what launching it means. Lets the
   // renderer check that a recorded install is still on disk, and recover
   // installs it has no record of: zip builds can't be matched by executable
-  // name (their file_name.desktop is an S3 key, not an .exe), only by the
-  // folder downloadTempFile named after the game.
-  public listLibraryFolders(): LibraryFolder[] {
+  // name (their file_name.desktop is an S3 key, not an .exe), only by what
+  // their folder says it holds or, in older ones, by the folder's name.
+  public async listLibraryFolders(): Promise<LibraryFolder[]> {
+    await this.swaps
     const libraryPath = this.getLibraryPath()
     const folders: LibraryFolder[] = []
     for (const dirent of fs.readdirSync(libraryPath, { withFileTypes: true })) {
-      // .incoming is an extraction still in progress (or one that crashed).
-      if (!dirent.isDirectory() || dirent.name.endsWith('.incoming')) continue
+      if (!dirent.isDirectory() || isTransitional(dirent.name)) continue
       const root = path.join(libraryPath, dirent.name)
       const entry = this.resolveBuildEntry(root)
       if (entry) {
@@ -487,11 +411,24 @@ export class InstallerService {
           root,
           entry: entry.path,
           kind: entry.kind,
-          buildKey: this.readBuildMarker(root)
+          ...readMarker(root)
         })
       }
     }
     return folders
+  }
+
+  // Every .exe of the installed games: legacy installs are recognised by theirs.
+  public async findInstalledExecutables(): Promise<string[]> {
+    await this.swaps
+    const roots = [this.getLibraryPath(), path.join(app.getPath('documents'), 'My Games')]
+    return roots
+      .filter((root) => fs.existsSync(root))
+      .flatMap((root) =>
+        this.searchForExecutablesRecursive(root).filter(
+          (file) => !isTransitional(path.relative(root, file).split(path.sep)[0])
+        )
+      )
   }
 
   // The index.html a browser-style build starts from. Engines nest their export
@@ -556,13 +493,16 @@ export class InstallerService {
         return { success: false, error: 'Uninstall target is outside the games library' }
       }
 
-      console.log('Uninstalling game:', game_id, 'using uninstaller:', uninstallerPath)
-
       // Zip builds have no Inno Setup uninstaller, so the caller passes either
       // the extracted folder itself or a file inside it; both mean "delete that
       // folder". Only an existing FILE is treated as a real uninstaller to run.
       const existsAsDirectory =
         fs.existsSync(uninstallerPath) && fs.statSync(uninstallerPath).isDirectory()
+      if (belongsToAnother(existsAsDirectory ? uninstallerPath : path.dirname(uninstallerPath), game_id)) {
+        return { success: false, error: 'That folder holds another game' }
+      }
+
+      console.log('Uninstalling game:', game_id, 'using uninstaller:', uninstallerPath)
 
       if (existsAsDirectory) {
         console.log('Uninstall target is a folder, deleting it:', uninstallerPath)

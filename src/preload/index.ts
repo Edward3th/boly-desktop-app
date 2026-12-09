@@ -50,20 +50,14 @@ if (process.contextIsolated) {
       onDownloadProgress: (callback) => {
         ipcRenderer.on('download-progress', (_event, ...args) => callback(...args))
       },
-      onDownloadComplete: (callback) => {
-        ipcRenderer.on('download-complete', (_event, ...args) => callback(...args))
-      },
-      onDownloadError: (callback) => {
-        ipcRenderer.on('download-error', (_event, ...args) => callback(...args))
-      },
       onInstallStarted: (callback) => {
         ipcRenderer.on('install-started', (_event, ...args) => callback(...args))
       },
-      onInstallError: (callback) => {
-        ipcRenderer.on('install-error', (_event, ...args) => callback(...args))
-      },
       onInstallComplete: (callback) => {
         ipcRenderer.on('install-complete', (_event, ...args) => callback(...args))
+      },
+      onInstallFailed: (callback) => {
+        ipcRenderer.on('install-failed', (_event, ...args) => callback(...args))
       },
       onGameStarted: (callback) => {
         ipcRenderer.on('game-started', (_event, ...args) => callback(...args))
@@ -79,11 +73,9 @@ if (process.contextIsolated) {
           [
             'download-started',
             'download-progress',
-            'download-complete',
-            'download-error',
             'install-started',
-            'install-error',
             'install-complete',
+            'install-failed',
             'game-started',
             'game-stopped',
             'game-launch-problem'
@@ -141,20 +133,14 @@ if (process.contextIsolated) {
     onDownloadProgress: (callback) => {
       ipcRenderer.on('download-progress', (_event, ...args) => callback(...args))
     },
-    onDownloadComplete: (callback) => {
-      ipcRenderer.on('download-complete', (_event, ...args) => callback(...args))
-    },
-    onDownloadError: (callback) => {
-      ipcRenderer.on('download-error', (_event, ...args) => callback(...args))
-    },
     onInstallStarted: (callback) => {
       ipcRenderer.on('install-started', (_event, ...args) => callback(...args))
     },
-    onInstallError: (callback) => {
-      ipcRenderer.on('install-error', (_event, ...args) => callback(...args))
-    },
     onInstallComplete: (callback) => {
       ipcRenderer.on('install-complete', (_event, ...args) => callback(...args))
+    },
+    onInstallFailed: (callback) => {
+      ipcRenderer.on('install-failed', (_event, ...args) => callback(...args))
     },
     onGameStarted: (callback) => {
       ipcRenderer.on('game-started', (_event, ...args) => callback(...args))
@@ -170,11 +156,9 @@ if (process.contextIsolated) {
         [
           'download-started',
           'download-progress',
-          'download-complete',
-          'download-error',
           'install-started',
-          'install-error',
           'install-complete',
+          'install-failed',
           'game-started',
           'game-stopped',
           'game-launch-problem'

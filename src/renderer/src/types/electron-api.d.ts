@@ -61,7 +61,7 @@ interface ElectronAPIExtended {
     build_id?: number
     buildKey?: string
     previousRoot?: string
-  }) => Promise<void>
+  }) => Promise<{ success: boolean; error?: string }>
 
   // Custom title-bar window controls
   windowMinimize: () => Promise<void>
@@ -73,9 +73,17 @@ interface ElectronAPIExtended {
   /**
    * Each game folder in the library with what launching it means (its .exe,
    * or its index.html) — how the library tells which installs are on disk.
+   * gameId and buildKey are absent in folders from before they were recorded.
    */
   listLibraryFolders: () => Promise<{
-    folders?: { name: string; root: string; entry: string; kind: 'exe' | 'html'; buildKey?: string }[]
+    folders?: {
+      name: string
+      root: string
+      entry: string
+      kind: 'exe' | 'html'
+      gameId?: number
+      buildKey?: string
+    }[]
     error?: string
   }>
   getUpdateState: () => Promise<AppUpdateState>
@@ -96,18 +104,27 @@ interface ElectronAPIExtended {
       total: number
     }) => void
   ) => void
-  onDownloadComplete: (callback: (data: { gameId: number; installPath: string }) => void) => void
-  onDownloadError: (callback: (data: { gameId: number; error: string }) => void) => void
-  onInstallStarted: (callback: (data: { gameId: number; installPath: string }) => void) => void
-  onInstallError: (callback: (data: { gameId: number; error: string }) => void) => void
+  onInstallStarted: (callback: (data: { gameId: number }) => void) => void
   onInstallComplete: (
     callback: (data: {
       gameId: number
       /** What launching needs: the .exe, or the build's index.html. */
       installPath: string
       /** Folder the build was extracted into; what uninstalling deletes. */
-      installRoot?: string
-      kind?: 'exe' | 'html'
+      installRoot: string
+      kind: 'exe' | 'html'
+      buildKey?: string
+    }) => void
+  ) => void
+  /** The download or the install failed. What was installed before is untouched. */
+  onInstallFailed: (
+    callback: (data: {
+      gameId: number
+      gameName: string
+      stage: 'download' | 'install'
+      /** Picks the message for the player: install_problem_<reason>. */
+      reason: string
+      error: string
     }) => void
   ) => void
   onGameStarted: (callback: (data: { gameId: number; pid: number }) => void) => void

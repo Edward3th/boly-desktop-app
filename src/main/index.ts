@@ -157,23 +157,7 @@ function registerIpcHandlers() {
         if (!fs.existsSync(baseDir)) return { error: `Directory does not exist: ${baseDir}` }
         return { files: installerService.searchForExecutablesRecursive(baseDir) }
       }
-      const legacyPath = path.join(app.getPath('documents'), 'My Games')
-      const newLibraryPath = installerService.getLibraryPath()
-      const pathsToSearch = [newLibraryPath]
-      if (legacyPath !== newLibraryPath && fs.existsSync(legacyPath)) {
-        pathsToSearch.push(legacyPath)
-      }
-      const allExeFiles: string[] = []
-      for (const searchDir of pathsToSearch) {
-        if (fs.existsSync(searchDir)) {
-          console.log(`Searching for games in: ${searchDir}`)
-          const files = installerService.searchForExecutablesRecursive(searchDir)
-          files.forEach((file) => {
-            if (!allExeFiles.includes(file)) allExeFiles.push(file)
-          })
-        }
-      }
-      return { files: allExeFiles }
+      return { files: await installerService.findInstalledExecutables() }
     } catch (error) {
       console.error('Error searching for executable files:', error)
       return { error: (error as Error).message }
@@ -182,7 +166,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('list-library-folders', async () => {
     try {
-      return { folders: installerService.listLibraryFolders() }
+      return { folders: await installerService.listLibraryFolders() }
     } catch (error) {
       console.error('Error listing library folders:', error)
       return { error: (error as Error).message }
@@ -204,9 +188,16 @@ function registerIpcHandlers() {
     return result.filePaths[0]
   })
 
+  // A game's folder has one use at a time: it isn't replaced or deleted while
+  // the game is open, nor opened while it's being replaced.
   ipcMain.handle('download-game', async (_event, appData) => {
     const { game_id, token, gameName, build_id, buildKey, previousRoot } = appData
-    return installerService.downloadTempFile(token, game_id, gameName, build_id, {
+    if (gameService.isActive(game_id)) return { success: false, error: 'The game is open' }
+    return installerService.downloadGame({
+      game_id,
+      token,
+      gameName,
+      build_id,
       buildKey: typeof buildKey === 'string' ? buildKey : undefined,
       previousRoot: typeof previousRoot === 'string' ? previousRoot : undefined
     })
@@ -214,10 +205,14 @@ function registerIpcHandlers() {
 
   ipcMain.handle('play-game', async (_event, appData) => {
     console.log('Play game event triggered')
+    if (installerService.isBusy(appData.game_id)) return { error: 'The game is being installed' }
     return gameService.playGame(appData)
   })
 
   ipcMain.handle('uninstall-game', async (_event, appData) => {
+    if (gameService.isActive(appData.game_id) || installerService.isBusy(appData.game_id)) {
+      return { success: false, error: 'The game is open or being installed' }
+    }
     localGameServer.unregister(appData.game_id)
     return installerService.uninstallGame(appData.game_id, appData.uninstallerPath)
   })
@@ -227,6 +222,7 @@ function registerIpcHandlers() {
   // install registry, so it supplies the paths; LocalGameServer validates
   // them against the real games library before anything is served.
   ipcMain.handle('play-local-game', async (_event, appData) => {
+    if (installerService.isBusy(appData.game_id)) return { error: 'The game is being installed' }
     return gameService.playLocalGame(appData)
   })
 
@@ -294,6 +290,15 @@ app.whenReady().then(() => {
       details: { type: details.type, reason: details.reason, exit_code: details.exitCode, name: details.name ?? null }
     })
   })
+
+  // Not in a second instance, about to quit: the first may be installing a game.
+  if (gotTheLock) {
+    try {
+      installerService.prepareLibrary()
+    } catch (error) {
+      console.error('Could not tidy up the games library:', error)
+    }
+  }
 
   // Register Handlers
   registerIpcHandlers()

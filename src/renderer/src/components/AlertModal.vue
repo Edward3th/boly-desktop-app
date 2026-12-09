@@ -35,6 +35,8 @@ const props = defineProps(['show'])
   height: 100%;
   background-color: rgba(0, 0, 0, 0.5);
   display: flex;
+  /* Its button must be reachable when the text is taller than the window. */
+  overflow-y: auto;
   transition: opacity 0.3s ease;
 }
 

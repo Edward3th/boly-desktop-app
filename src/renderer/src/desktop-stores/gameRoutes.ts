@@ -59,10 +59,11 @@ export const buildNeedsUpdate = (installedKey?: string, currentKey?: string | nu
   !currentKey.startsWith('/') &&
   installedKey !== currentKey
 
-// The folder InstallerService.downloadTempFile extracts a game into, named
-// after the game in whatever language the app was in at the time — keep the
-// two in step.
-const installFolderName = (gameName: string) => gameName.replace(/[^\w\sáéíóúÁÉÍÓÚñÑ]/g, '')
+// The folder a game is installed into, named after the game in whatever
+// language the app was in at the time — keep in step with installFolder in
+// main/services/buildFolder.ts.
+const installFolderName = (gameName: string) =>
+  gameName.replace(/[^\w\sáéíóúÁÉÍÓÚñÑ]/g, '').trim()
 
 const normalizePath = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase()
 const samePath = (a: string, b: string) => normalizePath(a) === normalizePath(b)
@@ -120,13 +121,7 @@ const useGameRoutes = defineStore('gameRoutes', {
     // maps them back to a game by file name — so for those this is the only
     // thing that puts them in the list. Upserts, so reinstalling to a new path
     // replaces the old entry instead of leaving a stale duplicate.
-    recordInstalledGame(game: {
-      gameId: number
-      route: string
-      kind: LocalGameKind
-      root?: string
-      buildKey?: string
-    }) {
+    recordInstalledGame(game: LocalGame) {
       this.localGames = [...this.localGames.filter((g) => g.gameId !== game.gameId), game]
       // An uninstaller left over from the build this one replaced points into
       // a folder that's gone (or is about to be).
@@ -203,12 +198,13 @@ const useGameRoutes = defineStore('gameRoutes', {
     },
 
     // Reconcile recorded installs with the library folder on disk: forget the
-    // ones whose folder is gone (deleted by hand, say), and recover installs
-    // there's no record of by the folder downloadTempFile named after the
-    // game. The latter covers zip builds installed while clearRoute() still
-    // dropped them, so those come back without another download. Either way
-    // the build comes from the folder's marker; a folder without one predates
-    // it, and buildNeedsUpdate() treats that install as outdated.
+    // ones whose folder is gone (deleted by hand, say) or holds another game,
+    // and recover installs there's no record of, by the game their folder says
+    // it holds or, in older ones, by the folder's name. The latter covers zip
+    // builds installed while clearRoute() still dropped them, so those come
+    // back without another download. Either way the build comes from the
+    // folder's marker; a folder without one predates it, and
+    // buildNeedsUpdate() treats that install as outdated.
     async syncWithLibraryFolders() {
       const result = await window.electronAPI.listLibraryFolders()
       if (!result.folders) {
@@ -218,9 +214,11 @@ const useGameRoutes = defineStore('gameRoutes', {
       }
       const folders = result.folders
 
-      this.localGames = this.localGames.filter(
-        (game) => !game.root || folders.some((folder) => samePath(folder.root, game.root!))
-      )
+      this.localGames = this.localGames.filter((game) => {
+        if (!game.root) return true
+        const folder = folders.find((f) => samePath(f.root, game.root!))
+        return folder !== undefined && (folder.gameId ?? game.gameId) === game.gameId
+      })
 
       const gamesStore = useGames()
       if (gamesStore.games.length === 0) {
@@ -231,21 +229,28 @@ const useGameRoutes = defineStore('gameRoutes', {
         const claimants = this.localGames.filter((game) =>
           game.root ? samePath(game.root, folder.root) : isInside(game.route, folder.root)
         )
-        // The folder knows which build it holds even when the list forgot
-        // (a rescan rebuilds legacy entries without one).
-        if (folder.buildKey) {
-          for (const game of claimants) game.buildKey ??= folder.buildKey
+        // The folder knows which build it holds even when the list doesn't: a
+        // rescan rebuilds legacy entries without one, and Boly may have been
+        // closed between an update finishing and the list hearing about it.
+        for (const game of claimants) {
+          if (!folder.buildKey || game.buildKey === folder.buildKey) continue
+          game.buildKey = folder.buildKey
+          if (game.root) Object.assign(game, { route: folder.entry, kind: folder.kind })
         }
         if (claimants.length > 0) continue
 
-        const game = gamesStore.games.find((g) =>
-          Object.values(g.name ?? {}).some((name) => name && installFolderName(name) === folder.name)
-        )
-        if (!game || this.localGames.some((g) => g.gameId === game.game_id)) continue
+        const gameId =
+          folder.gameId ??
+          gamesStore.games.find((g) =>
+            Object.values(g.name ?? {}).some(
+              (name) => name && installFolderName(name) === folder.name.trim()
+            )
+          )?.game_id
+        if (!gameId || this.localGames.some((g) => g.gameId === gameId)) continue
 
-        console.log('Recovered install from its folder:', folder.root, '-> game', game.game_id)
+        console.log('Recovered install from its folder:', folder.root, '-> game', gameId)
         this.localGames.push({
-          gameId: game.game_id,
+          gameId,
           route: folder.entry,
           kind: folder.kind,
           root: folder.root,

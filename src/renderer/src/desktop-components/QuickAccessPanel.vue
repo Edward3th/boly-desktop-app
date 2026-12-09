@@ -189,11 +189,20 @@ async function playResumeGame() {
 
   isLaunching.value = true
   try {
-    const result = await window.electronAPI.playGame({
-      game_id: game.game_id,
-      appPath: route?.route ?? game.game_Path,
-      token: auth.token
-    })
+    const result =
+      route?.kind === 'html'
+        ? await window.electronAPI.playLocalGame({
+            game_id: game.game_id,
+            root: route.root || route.route,
+            entryPath: route.route,
+            token: auth.token,
+            gameName: titleOf(game)
+          })
+        : await window.electronAPI.playGame({
+            game_id: game.game_id,
+            appPath: route?.route ?? game.game_Path,
+            token: auth.token
+          })
     if (result && result.error) {
       console.error('Failed to start game:', result.error)
       // A reported problem already shows LaunchProblemModal with the reason.

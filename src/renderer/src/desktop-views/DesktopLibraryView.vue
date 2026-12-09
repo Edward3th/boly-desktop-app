@@ -2,10 +2,11 @@
 //import { useI18n } from 'vue-i18n'
 import DesktopLibraryItem from '@/desktop-components/DesktopLibraryItem.vue'
 import GameFilters from '@/components/games/GameFilters.vue'
-import { computed, onMounted, ref, onBeforeUnmount, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuth, useUser, useSubscription, useGames, useLibraryStats } from '../stores'
 import useGameRoutes from '../desktop-stores/gameRoutes'
+import useDownloadStore from '../desktop-stores/download'
 import axios from 'axios'
 import type { Game, Subscription } from '@/types'
 import { storeToRefs } from 'pinia'
@@ -17,6 +18,7 @@ const subscriptionStore = useSubscription()
 const games = useGames()
 const libraryStats = useLibraryStats()
 const gameRoutesStore = useGameRoutes()
+const downloadStore = useDownloadStore()
 const router = useRouter()
 const isLoading = ref(true)
 const ownedGames = ref<Game[]>([])
@@ -40,7 +42,7 @@ function openSubscriptionSite() {
 // (games.getAll, which this view already loads) does, so each library game
 // borrows it from there by id. Assigned onto the same objects rather than
 // copies: DesktopLibraryItem mutates its item (installed, uninstalled...) and
-// the install handlers above update these same objects by index.
+// applyInstall below updates these same objects.
 const educationById = computed(() => new Map(games.games.map((game) => [game.game_id, game.education])))
 watch(
   [ownedGames, educationById],
@@ -74,72 +76,30 @@ if (!auth.isLoggedIn) {
   router.back()
 }
 
-function setupLibraryDownloadHandlers() {
-  window.electronAPI.onInstallStarted((data) => {
-    console.log('Library detected install started:', data)
+// Copies onto a game what the install list says about it.
+function applyInstall(game: Game) {
+  const found = gameRoutesStore.getRouteItems.find((local) => local.gameId === game.game_id)
+  game.isInstalled = found !== undefined
+  game.game_Path = found?.route ?? ''
+  // Entries written before html builds existed carry no kind; those were all
+  // executables.
+  game.game_Kind = found && (found.kind ?? 'exe')
+  game.game_Root = found?.root
+  game.installedBuildKey = found?.buildKey
+}
 
-    const gameIndex = allOwnedGames.value.findIndex((g) => g.game_id === data.gameId)
-    if (gameIndex !== -1) {
-      allOwnedGames.value[gameIndex].isInstalling = true
+// The download store records each finished install; show it on its card.
+watch(
+  () => downloadStore.lastInstalled,
+  (installed) => {
+    const game = allOwnedGames.value.find((g) => g.game_id === installed?.gameId)
+    if (game) {
+      applyInstall(game)
       updateDisplayedGames()
     }
-  })
-  window.electronAPI.onInstallComplete((data) => {
-    console.log('Library detected install complete:', data)
-
-    const gameIndex = allOwnedGames.value.findIndex((g) => g.game_id === data.gameId)
-    const installedBuildKey = gameIndex !== -1
-      ? allOwnedGames.value[gameIndex].file_name?.desktop
-      : undefined
-
-    if (gameIndex !== -1) {
-      allOwnedGames.value[gameIndex].isInstalled = true
-      allOwnedGames.value[gameIndex].isInstalling = false
-      allOwnedGames.value[gameIndex].game_Path = data.installPath
-      allOwnedGames.value[gameIndex].game_Kind = data.kind ?? 'exe'
-      allOwnedGames.value[gameIndex].game_Root = data.installRoot
-      // Remember which build this is, so a later approved build shows as an
-      // update rather than looking identical to what's already installed.
-      allOwnedGames.value[gameIndex].installedBuildKey = installedBuildKey
-      console.log('Setting game path to:', allOwnedGames.value[gameIndex].game_Path)
-
-      updateDisplayedGames()
-    }
-
-    // Recorded with the game id in hand, because the rescan below only finds
-    // .exe files — an html build has nothing for it to match on.
-    gameRoutesStore.recordInstalledGame({
-      gameId: data.gameId,
-      route: data.installPath,
-      kind: data.kind ?? 'exe',
-      root: data.installRoot,
-      buildKey: installedBuildKey
-    })
-
     loadGames()
-  })
-
-  window.electronAPI.onInstallError((data) => {
-    console.error('Library detected install error:', data)
-
-    const gameIndex = allOwnedGames.value.findIndex((g) => g.game_id === data.gameId)
-    if (gameIndex !== -1) {
-      allOwnedGames.value[gameIndex].isInstalling = false
-      allOwnedGames.value[gameIndex].installError = data.error || 'Unknown installation error'
-      updateDisplayedGames()
-    }
-  })
-}
-
-function cleanupLibraryDownloadHandlers() {
-  try {
-    window.electronAPI.removeAllListeners('install-complete')
-    window.electronAPI.removeAllListeners('install-started')
-    window.electronAPI.removeAllListeners('install-error')
-  } catch (error) {
-    console.error('Error cleaning up library download handlers:', error)
   }
-}
+)
 
 async function loadGames() {
   isSearchingGames.value = true
@@ -164,30 +124,12 @@ async function fetchOwnedGames() {
       console.log('User has active subscription. Loading all games.')
       await games.getAll()
       await loadGames()
-      const localGames = gameRoutesStore.getRouteItems
 
       allOwnedGames.value = games.games.map((game: Game) => {
         if (!game.banner_url) {
           game.banner_url = 'banner.jpg'
         }
-
-        const found = localGames.find((localGame) => localGame.gameId === game.game_id)
-
-        if (found !== undefined) {
-          game.game_Path = found.route
-          // Entries written before html builds existed carry no kind; those
-          // were all executables.
-          game.game_Kind = found.kind ?? 'exe'
-          game.game_Root = found.root
-          game.installedBuildKey = found.buildKey
-          game.isInstalled = true
-        } else {
-          game.isInstalled = false
-        }
-
-        game.isInstalling = false
-        game.installError = undefined
-
+        applyInstall(game)
         return game
       })
 
@@ -208,18 +150,7 @@ async function fetchOwnedGames() {
               existing.pending_build_id = pendingGame.pending_build_id
             } else {
               if (!pendingGame.banner_url) pendingGame.banner_url = 'banner.jpg'
-              const found = localGames.find((localGame) => localGame.gameId === pendingGame.game_id)
-              if (found !== undefined) {
-                pendingGame.game_Path = found.route
-                pendingGame.game_Kind = found.kind ?? 'exe'
-                pendingGame.game_Root = found.root
-                pendingGame.installedBuildKey = found.buildKey
-                pendingGame.isInstalled = true
-              } else {
-                pendingGame.isInstalled = false
-              }
-              pendingGame.isInstalling = false
-              pendingGame.installError = undefined
+              applyInstall(pendingGame)
               allOwnedGames.value.push(pendingGame)
             }
           }
@@ -235,34 +166,12 @@ async function fetchOwnedGames() {
         console.log('Extracted games list:', gamesList)
 
         await loadGames()
-        const localGames = gameRoutesStore.getRouteItems
-        const localUninstallers = gameRoutesStore.getUninstallerItems
-        console.log('Local uninstallers:', JSON.stringify(localUninstallers))
-        console.log('Local games:', JSON.stringify(localGames))
 
         allOwnedGames.value = gamesList.map((game: Game) => {
           if (!game.banner_url) {
             game.banner_url = 'banner.jpg'
           }
-
-          // Check if game is installed locally (if has a matching gameId)
-          const found = localGames.find((localGame) => localGame.gameId === game.game_id)
-
-          if (found !== undefined) {
-            game.game_Path = found.route
-            // Entries written before html builds existed carry no kind; those
-            // were all executables.
-            game.game_Kind = found.kind ?? 'exe'
-            game.game_Root = found.root
-            game.installedBuildKey = found.buildKey
-            game.isInstalled = true
-          } else {
-            game.isInstalled = false
-          }
-
-          game.isInstalling = false
-          game.installError = undefined
-
+          applyInstall(game)
           return game
         })
       }
@@ -303,7 +212,6 @@ function setFilter(filterType: 'installed' | 'owned' | 'subscription') {
 onMounted(async () => {
   if (auth.isLoggedIn && user.userId) {
     try {
-      setupLibraryDownloadHandlers()
       const success = await subscriptionStore.getUserSubscriptions(user.userId, {
         token: auth.token
       })
@@ -335,10 +243,6 @@ onMounted(async () => {
   } else {
     isLoading.value = false
   }
-})
-
-onBeforeUnmount(() => {
-  cleanupLibraryDownloadHandlers()
 })
 </script>
 
