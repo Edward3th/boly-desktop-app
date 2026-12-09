@@ -375,21 +375,32 @@ app.on('open-url', (event, url) => {
   }
 })
 
+// The open game closes with Boly, after saving. One that can't be closed (it
+// runs as administrator) doesn't keep Boly from quitting.
+let gamesClosed = false
+async function closeOpenGame(): Promise<void> {
+  try {
+    await gameService.cleanupActiveGameSession('app_closed')
+  } catch (error) {
+    console.error('The open game did not close:', error)
+  }
+  await gameService.cleanupActiveLocalGameSession()
+  gamesClosed = true
+}
+
 app.on('window-all-closed', async () => {
   console.log('Main window closed, cleaning up active game sessions...')
-  await gameService.cleanupActiveGameSession()
-  await gameService.cleanupActiveLocalGameSession()
+  await closeOpenGame()
   if (process.platform !== 'darwin') {
     app.quit()
   }
 })
 
 app.on('before-quit', async (event) => {
-  if (gameService.hasActiveSession()) {
+  if (gameService.hasActiveSession() && !gamesClosed) {
     console.log('App quitting with active game session, cleaning up...')
     event.preventDefault()
-    await gameService.cleanupActiveGameSession()
-    await gameService.cleanupActiveLocalGameSession()
+    await closeOpenGame()
 
     // Stop session monitoring
     authService.stopSessionMonitoring()

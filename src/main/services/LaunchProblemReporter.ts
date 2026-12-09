@@ -12,7 +12,6 @@ export type LaunchProblemStage =
   | 'validate'
   | 'no_key'
   | 'spawn'
-  | 'process_error'
   | 'early_exit'
   | 'local_register'
   | 'local_load'

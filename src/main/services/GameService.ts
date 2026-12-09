@@ -1,4 +1,4 @@
-import { spawn, execFile } from 'child_process'
+import type { ChildProcess } from 'child_process'
 import fs from 'fs'
 import { BrowserWindow } from 'electron'
 import axios from 'axios'
@@ -7,15 +7,20 @@ import { EventReporter, type AppEvent } from './EventReporter'
 import { AchievementNotifier } from './AchievementNotifier'
 import { AuthService } from './AuthService'
 import { LocalGameServer } from './LocalGameServer'
+import { askToClose, forceClose, isRunning, startGame } from './gameProcess'
 import { reportLaunchProblem, codeForValidationFailure, OutputTail } from './LaunchProblemReporter'
 
 interface ActiveGameSession {
-  pid: number
+  process: ChildProcess
   game_id: number
   token: string
   sessionStartTime: number
   lastRecordedPlayTimeMinutes: number
   intervalId?: NodeJS.Timeout
+  /** Why the app is closing the game, for the event its exit sends. */
+  closedBy?: string
+  /** It ignored the request to close, so it may not have saved. */
+  forced?: boolean
 }
 
 // A browser-style build (Unity WebGL, Godot HTML5, a plain web bundle),
@@ -131,83 +136,42 @@ export default class GameService {
     console.log('Playtime tracking stopped.')
   }
 
-  private isGameProcessRunning(pid: number): boolean {
-    try {
-      process.kill(pid, 0)
-      return true
-    } catch {
-      return false
-    }
+  // Lets the game quit as if the player had closed it, writing its save. One
+  // that doesn't is still closed before another account can play.
+  private async closeGame(session: ActiveGameSession): Promise<void> {
+    if (!isRunning(session.process) || (await askToClose(session.process))) return
+    console.warn(`The game did not close when asked; forcing it (PID: ${session.process.pid})`)
+    session.forced = true
+    await forceClose(session.process)
   }
-
-  private async waitForGameExit(pid: number, timeoutMs: number): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs
-    while (this.isGameProcessRunning(pid) && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 100))
-    }
-    return !this.isGameProcessRunning(pid)
-  }
-
-  private runTaskkill(pid: number, force: boolean): Promise<void> {
-    return new Promise((resolve) => {
-      const args = ['/pid', String(pid)]
-      // /t without /f fails for Unity's crash-handler child process, so the
-      // graceful request targets the game window alone.
-      if (force) args.push('/f', '/t')
-      execFile('taskkill', args, { windowsHide: true }, (error) => {
-        if (error && this.isGameProcessRunning(pid)) {
-          console.error(`Error closing game process (force=${force}):`, error)
-        }
-        resolve()
-      })
-    })
-  }
-
-  // Why the app closed a game, by process id, for the event its exit sends.
-  private closeReasons = new Map<number, string>()
 
   public cleanupActiveGameSession(reason?: string): Promise<void> {
     if (this.endingGameSession) return this.endingGameSession
     const session = this.activeGameSession
     if (!session) return Promise.resolve()
-    if (reason) this.closeReasons.set(session.pid, reason)
+    if (isRunning(session.process)) session.closedBy = reason
 
     this.endingGameSession = (async () => {
-      console.log(`Terminating active game session with PID: ${session.pid}`)
+      console.log(`Ending the game session (PID: ${session.process.pid})`)
       try {
         const sessionDurationMinutes = (Date.now() - session.sessionStartTime) / (1000 * 60)
-        await this.sendPlayTimeUpdate(
-          session.token,
-          session.game_id,
-          session.lastRecordedPlayTimeMinutes + sessionDurationMinutes
-        )
-
-        if (this.isGameProcessRunning(session.pid)) {
-          if (process.platform === 'win32') {
-            // Let the game run its normal quit handlers and write its save.
-            // A stuck game is still closed before another account can play.
-            await this.runTaskkill(session.pid, false)
-            if (!(await this.waitForGameExit(session.pid, 3000))) {
-              await this.runTaskkill(session.pid, true)
-              await this.waitForGameExit(session.pid, 1000)
-            }
-          } else {
-            process.kill(session.pid, 'SIGTERM')
-            if (!(await this.waitForGameExit(session.pid, 3000))) {
-              process.kill(session.pid, 'SIGKILL')
-              await this.waitForGameExit(session.pid, 1000)
-            }
-          }
-        }
+        await Promise.all([
+          this.sendPlayTimeUpdate(
+            session.token,
+            session.game_id,
+            session.lastRecordedPlayTimeMinutes + sessionDurationMinutes
+          ),
+          this.closeGame(session)
+        ])
       } catch (error) {
         console.error('Error during game session cleanup:', error)
       } finally {
-        if (!this.isGameProcessRunning(session.pid) && this.activeGameSession?.pid === session.pid) {
+        if (!isRunning(session.process) && this.activeGameSession === session) {
           this.stopPlaytimeTracking()
         }
       }
-      if (this.isGameProcessRunning(session.pid)) {
-        throw new Error(`Game process ${session.pid} is still running after the close request`)
+      if (isRunning(session.process)) {
+        throw new Error(`Game process ${session.process.pid} is still running after the close request`)
       }
     })().finally(() => {
       this.endingGameSession = null
@@ -234,6 +198,22 @@ export default class GameService {
       console.log(`[GameService] ── Launching game ──────────────────────────────`)
       console.log(`[GameService]   game_id  : ${game_id}`)
       console.log(`[GameService]   appPath  : ${appPath}`)
+
+      // Before asking for the key: a new key ends this game's session on any
+      // other computer.
+      if (!appPath || !fs.statSync(appPath, { throwIfNoEntry: false })?.isFile()) {
+        this.gameSessionLaunching = false
+        reportLaunchProblem(
+          {
+            gameId: game_id,
+            stage: 'game_missing',
+            code: 'game_missing',
+            message: `Game executable not found: ${appPath}`
+          },
+          token
+        )
+        return { error: 'Game executable not found.', reported: true }
+      }
 
       const reqValidate = { game_id, token }
 
@@ -285,16 +265,14 @@ export default class GameService {
         // drop -token here to close the argv JWT-leak (see
         // Game_integration_readme.md → "Completing the migration").
         // Folder where the SDK drops unlock notices for the Steam-style popup
-        // (boly-sdk spec/PROTOCOL.md §5.1). Quoted: with shell: true the
-        // arguments go through cmd.exe, and the user's profile path can
-        // contain spaces.
+        // (boly-sdk spec/PROTOCOL.md §5.1).
         const notifier = AchievementNotifier.getInstance()
         const eventsDir = notifier.createSessionFolder(game_id)
         const args = [
           '-game_id', String(reqValidate.game_id),
           '-key', validationResponse.data.tempKey,
           '-token', token,
-          '-boly_events_dir', `"${eventsDir}"`
+          '-boly_events_dir', eventsDir
         ]
         // Point the game at the same API as the app, so its heartbeats follow
         // the app when the API moves (api.boly.cl since phase 5 of the AWS
@@ -302,35 +280,19 @@ export default class GameService {
         // without it they use the address built into the game.
         args.push('-api_base', apiBaseUrl)
 
-        if (!appPath || !fs.existsSync(appPath)) {
-          this.gameSessionLaunching = false
-          reportLaunchProblem(
-            {
-              gameId: game_id,
-              stage: 'game_missing',
-              code: 'game_missing',
-              message: `Game executable not found: ${appPath}`
-            },
-            token
-          )
-          return { error: 'Game executable not found.', reported: true }
-        }
-
         const output = new OutputTail()
-        const appProcess = spawn('"' + appPath + '"', args, {
-          shell: true,
-          detached: false
-        })
-
-        if (!appProcess.pid) {
-          console.error('[GameService] ✗ Failed to launch application or get PID.')
+        let appProcess: ChildProcess
+        try {
+          appProcess = await startGame(appPath, args)
+        } catch (error: any) {
           this.gameSessionLaunching = false
           reportLaunchProblem(
             {
               gameId: game_id,
               stage: 'spawn',
               code: 'blocked',
-              message: `The game process did not start: ${appPath}`
+              message: `The game process did not start: ${error.message}`,
+              details: { app_path: appPath }
             },
             token
           )
@@ -348,13 +310,14 @@ export default class GameService {
           output.push('stderr', data)
         })
 
-        this.activeGameSession = {
-          pid: appProcess.pid,
+        const session: ActiveGameSession = {
+          process: appProcess,
           game_id: game_id,
           token: token,
           sessionStartTime: Date.now(),
           lastRecordedPlayTimeMinutes: lastRecordedPlayTimeMinutes
         }
+        this.activeGameSession = session
 
         this.gameSessionLaunching = false
         notifier.start(game_id, validationResponse.data.tempKey, eventsDir, token)
@@ -364,50 +327,34 @@ export default class GameService {
           pid: appProcess.pid
         })
 
-        this.activeGameSession.intervalId = setInterval(async () => {
-          if (this.activeGameSession) {
-            try {
-              process.kill(this.activeGameSession.pid, 0)
+        session.intervalId = setInterval(async () => {
+          // Check if user is still authenticated using AuthService singleton
+          const isAuthenticated = await AuthService.getInstance().checkUserAuthentication()
+          if (!isAuthenticated) {
+            console.warn(`[GameService] ✗ User is no longer authenticated — terminating game (PID: ${appProcess.pid})`)
+            await this.cleanupActiveGameSession('session_rejected')
+            return
+          }
 
-              // Check if user is still authenticated using AuthService singleton
-              const isAuthenticated = await AuthService.getInstance().checkUserAuthentication()
-              if (!isAuthenticated) {
-                console.warn(`[GameService] ✗ User is no longer authenticated — terminating game (PID: ${this.activeGameSession.pid})`)
-                await this.cleanupActiveGameSession('session_rejected')
-                return
-              }
+          const sessionDurationMinutes = (Date.now() - session.sessionStartTime) / (1000 * 60)
+          const updateSuccess = await this.sendPlayTimeUpdate(
+            session.token,
+            session.game_id,
+            session.lastRecordedPlayTimeMinutes + sessionDurationMinutes
+          )
 
-              const currentTime = Date.now()
-              const sessionDurationMinutes =
-                (currentTime - this.activeGameSession.sessionStartTime) / (1000 * 60)
-              const newTotalPlayTimeMinutes =
-                this.activeGameSession.lastRecordedPlayTimeMinutes + sessionDurationMinutes
-
-              const updateSuccess = await this.sendPlayTimeUpdate(
-                this.activeGameSession.token,
-                this.activeGameSession.game_id,
-                newTotalPlayTimeMinutes
-              )
-
-              if (!updateSuccess) {
-                console.warn(`[GameService] ✗ Playtime update failed (auth rejected) — terminating game (PID: ${this.activeGameSession.pid})`)
-                await this.cleanupActiveGameSession('playtime_rejected')
-                return
-              }
-            } catch {
-              // Process died on its own
-              console.log(`[GameService] Game process (PID: ${this.activeGameSession?.pid}) is no longer running — cleaning up session`)
-              this.cleanupActiveGameSession()
-            }
+          if (!updateSuccess) {
+            console.warn(`[GameService] ✗ Playtime update failed (auth rejected) — terminating game (PID: ${appProcess.pid})`)
+            await this.cleanupActiveGameSession('playtime_rejected')
           }
         }, this.PLAYTIME_UPDATE_INTERVAL_MS)
 
         appProcess.on('exit', async (code) => {
-          const sessionSecs = (Date.now() - (this.activeGameSession?.sessionStartTime ?? Date.now())) / 1000
+          const sessionSecs = (Date.now() - session.sessionStartTime) / 1000
           console.log(`[GameService] Game process exited (PID: ${appProcess.pid}, exit code: ${code}, ran for ~${sessionSecs.toFixed(1)}s)`)
-          const closedBy = appProcess.pid ? this.closeReasons.get(appProcess.pid) : undefined
-          if (appProcess.pid) this.closeReasons.delete(appProcess.pid)
-          const quiet = closedBy === 'ended_from_app' || closedBy === 'signed_out'
+          const { closedBy, forced = false } = session
+          const quiet =
+            !forced && ['ended_from_app', 'signed_out', 'app_closed'].includes(closedBy ?? '')
           const runSeconds = Math.round(sessionSecs)
           // A game on Boly SDK 0.4.1+ says why it closed itself: the server
           // rejected its session (403), or the API was out of reach.
@@ -432,14 +379,14 @@ export default class GameService {
                 severity: closedBy ? (quiet ? 'info' : 'warning') : code === 0 ? 'info' : 'error',
                 gameId: game_id,
                 message: closedBy
-                  ? `Closed by the app (${closedBy}) after ${runSeconds} s`
+                  ? `Closed by the app (${closedBy}${forced ? ', forced' : ''}) after ${runSeconds} s`
                   : `Exited with code ${code} after ${runSeconds} s`,
-                details: { exit_code: code, run_seconds: runSeconds, reason: closedBy ?? null }
+                details: { exit_code: code, run_seconds: runSeconds, reason: closedBy ?? null, forced }
               }
           // Every game exit goes to event_log: on its own (with its exit
           // code, or the SDK's reason) or closed by the app (with why).
           void EventReporter.getInstance().report(exitEvent, token)
-          if (sessionSecs < 15) {
+          if (sessionSecs < 15 && !closedBy) {
             console.warn(`[GameService] ⚠ Game exited within 15 seconds — this usually means the game rejected its license key.`)
             console.warn(`[GameService]   Check the backend logs for validateToken errors for game_id=${game_id}`)
             reportLaunchProblem(
@@ -460,19 +407,8 @@ export default class GameService {
           this.cleanupActiveGameSession()
         })
 
-        appProcess.on('error', async (err) => {
+        appProcess.on('error', (err) => {
           console.error(`[GameService] ✗ Game process error (PID: ${appProcess.pid}): ${err.message}`)
-          reportLaunchProblem(
-            {
-              gameId: game_id,
-              stage: 'process_error',
-              code: 'blocked',
-              message: err.message,
-              details: { app_path: appPath, output: output.text() }
-            },
-            token
-          )
-          this.cleanupActiveGameSession()
         })
 
         return { success: true, pid: appProcess.pid }
@@ -495,7 +431,7 @@ export default class GameService {
     } catch (error: any) {
       console.error(`[GameService] ✗ Unexpected error in playGame:`, error.message)
       this.gameSessionLaunching = false
-      await this.cleanupActiveGameSession()
+      await this.cleanupActiveGameSession('launch_error')
       reportLaunchProblem(
         { gameId: game_id, stage: 'unexpected', code: 'unknown', message: String(error?.message ?? error) },
         token
