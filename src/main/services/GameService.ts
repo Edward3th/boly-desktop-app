@@ -33,7 +33,11 @@ interface ActiveLocalGameSession {
   sessionStartTime: number
   lastRecordedPlayTimeMinutes: number
   intervalId?: NodeJS.Timeout
+  closedBy?: string
 }
+
+// The app closing a game for these is nothing to look into.
+const EXPECTED_CLOSINGS = ['ended_from_app', 'signed_out', 'app_closed']
 
 export default class GameService {
   private static instance: GameService
@@ -353,8 +357,7 @@ export default class GameService {
           const sessionSecs = (Date.now() - session.sessionStartTime) / 1000
           console.log(`[GameService] Game process exited (PID: ${appProcess.pid}, exit code: ${code}, ran for ~${sessionSecs.toFixed(1)}s)`)
           const { closedBy, forced = false } = session
-          const quiet =
-            !forced && ['ended_from_app', 'signed_out', 'app_closed'].includes(closedBy ?? '')
+          const quiet = !forced && EXPECTED_CLOSINGS.includes(closedBy ?? '')
           const runSeconds = Math.round(sessionSecs)
           // A game on Boly SDK 0.4.1+ says why it closed itself: the server
           // rejected its session (403), or the API was out of reach.
@@ -385,7 +388,7 @@ export default class GameService {
               }
           // Every game exit goes to event_log: on its own (with its exit
           // code, or the SDK's reason) or closed by the app (with why).
-          void EventReporter.getInstance().report(exitEvent, token)
+          void EventReporter.getInstance().report(exitEvent, token, false)
           if (sessionSecs < 15 && !closedBy) {
             console.warn(`[GameService] ⚠ Game exited within 15 seconds — this usually means the game rejected its license key.`)
             console.warn(`[GameService]   Check the backend logs for validateToken errors for game_id=${game_id}`)
@@ -440,7 +443,7 @@ export default class GameService {
     }
   }
 
-  public async cleanupActiveLocalGameSession(): Promise<void> {
+  public async cleanupActiveLocalGameSession(reason = 'ended_from_app'): Promise<void> {
     const session = this.activeLocalGameSession
     if (!session) return
 
@@ -468,6 +471,7 @@ export default class GameService {
     // window is still open. Its 'closed' handler lands back here and finds
     // no session.
     if (!session.window.isDestroyed()) {
+      session.closedBy ??= reason
       session.window.close()
     }
 
@@ -535,24 +539,28 @@ export default class GameService {
       gameWindow.once('ready-to-show', () => gameWindow.show())
       await gameWindow.loadURL(registration.url)
 
-      this.activeLocalGameSession = {
+      const localSession: ActiveLocalGameSession = {
         window: gameWindow,
         game_id,
         token,
         sessionStartTime: Date.now(),
         lastRecordedPlayTimeMinutes
       }
+      this.activeLocalGameSession = localSession
       this.gameSessionLaunching = false
 
       WindowManager.getInstance().send('game-started', { gameId: game_id })
+      const reporter = EventReporter.getInstance()
+      void reporter.report({ category: 'game', code: 'game_opened', severity: 'info', gameId: game_id }, token, false)
 
-      this.activeLocalGameSession.intervalId = setInterval(async () => {
+      localSession.intervalId = setInterval(async () => {
         const session = this.activeLocalGameSession
         if (!session) return
 
         const isAuthenticated = await AuthService.getInstance().checkUserAuthentication()
         if (!isAuthenticated) {
           console.warn(`[GameService] ✗ User is no longer authenticated — closing local game window`)
+          session.closedBy = 'session_rejected'
           session.window.close()
           return
         }
@@ -565,13 +573,22 @@ export default class GameService {
         )
         if (!updateSuccess) {
           console.warn(`[GameService] ✗ Playtime update failed (auth rejected) — closing local game window`)
+          session.closedBy = 'playtime_rejected'
           session.window.close()
         }
       }, this.PLAYTIME_UPDATE_INTERVAL_MS)
 
       // The only way this session ends: the player closes the window. There
       // is no child process to exit on its own.
-      gameWindow.on('closed', () => {
+      gameWindow.once('closed', () => {
+        const reason = localSession.closedBy
+        void reporter.report({
+          category: 'game',
+          code: reason ? 'closed_by_app' : 'exit_normal',
+          severity: reason && !EXPECTED_CLOSINGS.includes(reason) ? 'warning' : 'info',
+          gameId: game_id,
+          details: { reason, run_seconds: Math.round((Date.now() - localSession.sessionStartTime) / 1000) }
+        }, token, false)
         this.cleanupActiveLocalGameSession()
       })
 

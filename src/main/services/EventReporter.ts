@@ -146,17 +146,19 @@ export class EventReporter {
     }, FLUSH_EVERY_MS)
     this.timer.unref?.()
     app.on('before-quit', () => this.saveNow())
+    // Again once the windows are closed: a browser game's reports its end then.
+    app.on('will-quit', () => this.saveNow())
     if (this.queue.length) void this.flush()
   }
 
   // Queues an event. The token is read from the window when not given.
-  async report(event: AppEvent, token?: string | null): Promise<void> {
+  async report(event: AppEvent, token?: string | null, deduplicate = true): Promise<void> {
     if (!SLUG.test(event.category) || !SLUG.test(event.code)) return
     // The same event within a minute is sent once (a crash loop, a window
     // error repeating on every frame).
     const key = `${event.category}|${event.code}|${event.gameId ?? ''}|${event.message ?? ''}`
     const now = Date.now()
-    if ((this.recent.get(key) ?? 0) > now - 60_000) return
+    if (deduplicate && (this.recent.get(key) ?? 0) > now - 60_000) return
     this.recent.set(key, now)
     if (this.recent.size > 1000) this.recent.clear()
 

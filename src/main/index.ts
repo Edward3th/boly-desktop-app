@@ -231,8 +231,9 @@ function registerIpcHandlers() {
   // The renderer calls it before the logout request, while the token can
   // still record the final playtime.
   ipcMain.handle('end-game-session', async (_event, reason?: string) => {
-    await gameService.cleanupActiveGameSession(typeof reason === 'string' ? reason : 'ended_from_app')
-    await gameService.cleanupActiveLocalGameSession()
+    const why = typeof reason === 'string' ? reason : 'ended_from_app'
+    await gameService.cleanupActiveGameSession(why)
+    await gameService.cleanupActiveLocalGameSession(why)
   })
 
   // The window reports its own events (sign-outs, its errors). It sends the
@@ -357,7 +358,7 @@ app.whenReady().then(() => {
   authService.on('session-invalidated', async () => {
     console.log('Session invalidated event received. Cleaning up games.')
     await gameService.cleanupActiveGameSession('session_invalidated')
-    await gameService.cleanupActiveLocalGameSession()
+    await gameService.cleanupActiveLocalGameSession('session_invalidated')
   })
 
   const win = windowManager.getMainWindow()
@@ -389,7 +390,7 @@ async function closeOpenGame(): Promise<void> {
   } catch (error) {
     console.error('The open game did not close:', error)
   }
-  await gameService.cleanupActiveLocalGameSession()
+  await gameService.cleanupActiveLocalGameSession('app_closed')
   gamesClosed = true
 }
 
